@@ -1,0 +1,9 @@
+schema_version: 1
+track: software-architecture
+target_lang: python
+content_langs:
+- python
+- yaml
+- sql
+- bash
+docs_in_readme: false
