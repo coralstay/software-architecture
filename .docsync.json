@@ -1,17 +1,28 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "repository": "coralstay/software-architecture",
+  "project_type": "learning_track",
   "mode": "archive",
-  "facts_output": "docs/docsync/facts.v1.json",
-  "evidence_output": "docs/docsync/evidence.v1.json",
-  "verification_doc": "docs/docsync/VERIFICATION.md",
-  "legacy_dir": "docs/.legacy",
-  "claim_lint": {
+  "documents": {
+    "mirror_spec": "PROJECT_STRUCTURE.md",
+    "docs_index": "docs/README.md",
+    "references": "references/README.md",
+    "verification": "docs/docsync/VERIFICATION.md"
+  },
+  "readme_format": {
     "files": [
       "README.md"
     ],
+    "check_summary_card": true,
+    "check_sections": true,
+    "forbid_heading_emoji": true,
     "check_relative_links": true,
-    "check_make_targets": false,
-    "check_format_spec": true
-  }
+    "check_tables": true,
+    "max_readme_lines": 210,
+    "min_doc_chars": 40
+  },
+  "facts_output": "docs/docsync/facts.v1.json",
+  "evidence_output": "docs/docsync/evidence.v1.json",
+  "verification_doc": "docs/docsync/VERIFICATION.md",
+  "legacy_dir": "docs/.legacy"
 }
