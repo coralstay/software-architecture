@@ -1,0 +1,42 @@
+# ---
+# title: software-architecture-ruff-config
+# description: software-architecture 트랙 테스트 스위트용 Ruff 정적 분석·독스트링·타입·복잡도 규칙 설정
+# authors: [coralstay]
+# license: AGPL-3.0-only
+# status: draft
+# created_date: '2026-12-12'
+# updated_date: '2026-12-12'
+# ---
+# [왜] 상위 freeride/ruff.toml의 ERA001 예외 경로("tests/**/*.py")가 하위 트랙 상대 경로에 매칭되지 않아
+#   source-header YAML 헤더 주석을 오탐하므로 트랙 로컬 ruff.toml을 명시해 PEP 8/257·타입·복잡도 게이트를 고정한다.
+#   참고: PEP 8, PEP 257, 『읽기 쉬운 코드』 Ch.2–3, 『Code Complete 2』 Ch.11, source-header decision-1.
+# [동작] 입력: tests/**/*.py → 처리: py39 대상 E/W/F/N/D100·D101·D103·D104/ANN/B/UP/C90/SIM/ARG/I 린트 수행 →
+#   출력: 위반 목록 및 종료 코드(0 통과, 1 위반).
+# [확인] ruff check --no-cache tests, ruff check --no-cache --select D100,D101,D103,D104 tests, source-header lint --strict . 통과.
+# [한계] source-header 주석 줄 길이·프론트매터 구문을 배려해 E501·ERA001·D102는 제외하고 모듈/클래스/함수 독스트링(D100/D101/D103/D104)을 강제한다.
+
+target-version = "py39"
+line-length = 120
+
+[lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "N",
+    "D100",
+    "D101",
+    "D103",
+    "D104",
+    "ANN",
+    "B",
+    "UP",
+    "C90",
+    "SIM",
+    "ARG",
+    "I",
+]
+ignore = ["E501"]
+
+[lint.mccabe]
+max-complexity = 12

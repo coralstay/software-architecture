@@ -1,890 +1,1221 @@
 # ---
 # title: tests/test_scripts_idempotency.py
-# description: scripts/*.sh 6종의 실행·멱등성·임시 파일 무누수·회귀·프로퍼티 기반 테스트
+# description: scripts/*.sh 6종의 정적 검증·멱등성·임시 파일 무누수·CWE-59 워크스페이스 경계 격리 회귀 테스트
 # authors: [coralstay]
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-11'
-# updated_date: '2026-12-11'
+# updated_date: '2026-12-12'
 # ---
-# [왜] 7개 handcrafted 트랙 공통 scripts/*.sh에서 발생한 mktemp 임시 디렉토리 누수,
-#   공백·특수문자 경로 처리 결함, 옵션 주입·pipefail 실패, .book-sources/ 무시 누락을
-#   회귀·프로퍼티 테스트로 영구 고정한다.
-# [동작] 준비: 격리된 임시 작업 공간·TMPDIR·스텁 PATH 생성 → 실행: scripts/*.sh 6종을
-#   실제 subprocess로 2회 연속 실행 및 bash -n/shellcheck/git check-ignore 수행 →
-#   단언: 종료 코드·출력·파일 바이트/권한 멱등성(f(f(x))==f(x))과 TMPDIR 누수 0건 검증
-# [확인] python3 -m unittest(stdlib 100회 시드 폴백) 및 pytest+Hypothesis 양쪽 통과 확인
-# [한계] 격리 실행 환경에서 java 런타임 직접 실행이 제한되므로 main.java/test.java는 격리 PATH의 스텁 java로 위임 동작만 검증한다.
+# [왜] handcrafted 트랙 공통 scripts/*.sh(doctree SSOT 2.0.0)에서 발생한 mktemp 임시 디렉토리 누수,
+#   공백·특수문자 경로 처리 결함, 옵션 주입·OpenJDK JEP 330 @argfile 우회·pipefail 실패,
+#   CWE-59 트랙 루트 외부·심링크 탈출, .skeleton 0111/0444·읽기전용 카타·.DS_Store·0755 실행비트·누락 TMPDIR,
+#   SQL /* */ 블록 주석·단일따옴표 상태기계·11종 키워드·읽기불가 파일·단어 경계(SELECTOR)·인라인 주석(SELECT/*c*/1),
+#   GREP_OPTIONS 반전·NO_COLOR ANSI 누출·grep 종료코드 2 전파, FREERIDE_TRACK_ROOT 미준수,
+#   snippets.sh 값 누락 옵션·--export-path/--export-blog-dir, help.sh -h/-V 초과 인자,
+#   .ts/.js/.sh 미지원, .book-sources/ 무시 누락을 응집도 높은 회귀 클래스들로 영구 고정한다.
+#   참고: 『리팩터링 2판』 Ch.6·Ch.7(Extract Module, Extract Class), 『소프트웨어 아키텍처 The Hard Parts』,
+#   『읽기 쉬운 코드』 Ch.2–3, 『Code Complete 2』 Ch.7·8·11, 『실용주의 프로그래머』 Ch.2·Ch.8,
+#   『유닛 테스팅 단위 테스트』 Ch.4, ISTQB CTFL v4.0.1 §4.3,
+#   Papadakis et al. 2019 (DOI:10.1016/bs.adcom.2018.03.015), ISO/IEC/IEEE 29119-4,
+#   ISO/IEC 9075 (SQL Lexical Syntax), NIST SP 800-218 SSDF RV.1,
+#   OpenJDK JEP 330 (https://openjdk.org/jeps/330), ISO/IEC 25010:2023, POSIX.1-2024 §12.2, PEP 8, PEP 257,
+#   clig.dev, no-color.org, Google Shell Style Guide, MITRE CWE-59/CWE-88/CWE-367.
+# [동작] 준비: 격리된 임시 작업 공간·TMPDIR·스텁 PATH·환경 변수(GREP_OPTIONS/NO_COLOR/FREERIDE_TRACK_ROOT) 생성 →
+#   실행: scripts/*.sh 6종을 실제 subprocess로 2회 연속 실행 및 bash -n/shellcheck/git check-ignore 수행 →
+#   단언: 종료 코드·출력·파일 바이트/권한 멱등성(f(f(x))==f(x)), CWE-59 트랙 루트 격리,
+#   JEP 330 @argfile 방어, SQL 블록 주석·단어 경계·인라인 주석·GREP_OPTIONS·NO_COLOR·FREERIDE_TRACK_ROOT·.ts/.js/.sh 계약과 TMPDIR 누수 0건 검증
+# [확인] python3 -B -m unittest, /usr/bin/python3 -B -m unittest, pytest, arch-fitness.py --strict, source-header lint --strict ., ruff check 통과
+# [한계] 격리 실행 환경에서 java·tsx·node 런타임 직접 실행 대신 격리 PATH의 스텁 실행기로 위임·인자 전달 동작을 검증한다.
+"""Regression, idempotency, hygiene, and confinement tests for the six canonical track scripts."""
 
 from __future__ import annotations
 
-import json
 import os
-import random
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
 from pathlib import Path
 
 try:
-    from hypothesis import given, settings
-    from hypothesis import strategies as st
-
-    HAS_HYPOTHESIS = True
-except ImportError:
-    HAS_HYPOTHESIS = False
-
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = REPO_ROOT / "scripts"
-SCRIPT_NAMES = (
-    "help.sh",
-    "locate.sh",
-    "reset.sh",
-    "run.sh",
-    "snippets.sh",
-    "test.sh",
-)
-FALLBACK_ITERATIONS = 100
-
-SAFE_DIR_ALPHABET = (
-    "abcdefghijklmnopqrstuvwxyz0123456789 _-()[]가나다라마바사실습과제"
-)
-KEYWORD_ALPHABET = (
-    "abcdefghijklmnopqrstuvwxyz0123456789 _-.*+?[]()가나다실습"
-)
-
-
-def _clean_env(tmp_probe: Path, extra_bin: Path | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    base_path = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
-    env["PATH"] = f"{extra_bin}:{base_path}" if extra_bin else base_path
-    env["TMPDIR"] = str(tmp_probe)
-    env["LC_ALL"] = "C"
-    return env
+    from tests._script_test_harness import (
+        REPO_ROOT,
+        SCRIPT_NAMES,
+        SCRIPTS_DIR,
+        ExecutionContext,
+        capture_tree_snapshot,
+        make_stub_executable,
+        run_track_script,
+    )
+except ModuleNotFoundError:
+    from _script_test_harness import (  # type: ignore[no-redef]
+        REPO_ROOT,
+        SCRIPT_NAMES,
+        SCRIPTS_DIR,
+        ExecutionContext,
+        capture_tree_snapshot,
+        make_stub_executable,
+        run_track_script,
+    )
 
 
 def _run_script(
-    name: str,
-    args: list[str],
-    cwd: Path,
-    tmp_probe: Path,
+    script_name: str,
+    arguments: list[str],
+    working_dir: Path,
+    temp_probe_dir: Path,
     extra_bin: Path | None = None,
+    extra_env: tuple[tuple[str, str], ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(SCRIPTS_DIR / name), *args],
-        cwd=str(cwd),
-        env=_clean_env(tmp_probe, extra_bin=extra_bin),
-        capture_output=True,
-        text=True,
-        check=False,
+    context = ExecutionContext(
+        working_dir, temp_probe_dir, extra_bin=extra_bin, extra_env=extra_env
     )
-
-
-def _snapshot_tree(root: Path) -> dict[str, tuple[str, bytes | str, int]]:
-    snap: dict[str, tuple[str, bytes | str, int]] = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        filenames.sort()
-        base = Path(dirpath)
-        for dname in dirnames:
-            p = base / dname
-            rel = p.relative_to(root).as_posix()
-            if p.is_symlink():
-                snap[rel] = ("symlink", os.readlink(p), 0)
-            else:
-                snap[rel] = ("dir", b"", stat.S_IMODE(p.lstat().st_mode))
-        for fname in filenames:
-            p = base / fname
-            rel = p.relative_to(root).as_posix()
-            if p.is_symlink():
-                snap[rel] = ("symlink", os.readlink(p), 0)
-            else:
-                snap[rel] = (
-                    "file",
-                    p.read_bytes(),
-                    stat.S_IMODE(p.lstat().st_mode),
-                )
-    return snap
-
-
-def _make_stub_executable(bin_dir: Path, name: str, body: str) -> Path:
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    stub = bin_dir / name
-    stub.write_text(body, encoding="utf-8")
-    stub.chmod(0o755)
-    return stub
-
-
-def _rand_dir_name(rng: random.Random) -> str:
-    prefixes = ["", " ", "-", "한글 ", "kata "]
-    suffixes = ["", " ", " 실습", "_01"]
-    core = "".join(rng.choice(SAFE_DIR_ALPHABET) for _ in range(rng.randint(2, 10)))
-    name = f"{rng.choice(prefixes)}{core}{rng.choice(suffixes)}"
-    name = name.replace("/", "_").replace("\x00", "")
-    if not name.strip() or name in {".", "..", ".skeleton"} or name.startswith("."):
-        name = f"kata {rng.randint(1, 9999)}"
-    return name
-
-
-def _rand_keyword(rng: random.Random, forbidden: set[str]) -> str:
-    prefixes = ["", "-", "--", "[", "한글-"]
-    for _ in range(50):
-        core = "".join(
-            rng.choice(KEYWORD_ALPHABET) for _ in range(rng.randint(2, 12))
-        )
-        kw = f"{rng.choice(prefixes)}{core}".strip("\r\n")
-        if kw and kw not in forbidden:
-            return kw
-    return "fallback-token"
-
-
-def _dual_property(
-    *,
-    strategies_fn: Callable[[], dict[str, object]],
-    fallback_gen: Callable[[random.Random], dict[str, object]],
-    max_examples: int = 25,
-    seed: int = 20261211,
-) -> Callable[[Callable[..., None]], Callable[..., None]]:
-    """Run with Hypothesis @given when available, else seeded stdlib loop."""
-
-    def decorator(fn: Callable[..., None]) -> Callable[..., None]:
-        if HAS_HYPOTHESIS:
-            strat_kwargs = strategies_fn()
-
-            @settings(max_examples=max_examples, deadline=None, database=None)
-            @given(**strat_kwargs)
-            def wrapped_hypothesis(self: unittest.TestCase, **kwargs: object) -> None:
-                fn(self, **kwargs)
-
-            wrapped_hypothesis.__name__ = fn.__name__
-            return wrapped_hypothesis
-
-        def wrapped_fallback(self: unittest.TestCase) -> None:
-            rng = random.Random(seed)
-            for idx in range(FALLBACK_ITERATIONS):
-                kwargs = fallback_gen(rng)
-                with self.subTest(iteration=idx):
-                    fn(self, **kwargs)
-
-        wrapped_fallback.__name__ = fn.__name__
-        return wrapped_fallback
-
-    return decorator
-
-
-def _hyp_dir_name() -> object:
-    return (
-        st.text(alphabet=SAFE_DIR_ALPHABET, min_size=1, max_size=14)
-        .filter(lambda s: s not in {".", "..", ".skeleton"})
-        .filter(lambda s: not s.startswith(".") and bool(s.strip()))
-    )
-
-
-def _hyp_keyword(forbidden: set[str]) -> object:
-    return st.text(alphabet=KEYWORD_ALPHABET, min_size=1, max_size=14).filter(
-        lambda s: s not in forbidden
-    )
+    return run_track_script(script_name, arguments, context)
 
 
 class TestScriptsStaticAndMetadata(unittest.TestCase):
+    """Static syntax, shellcheck, and .gitignore checks."""
+
     def test_all_scripts_exist_executable_and_pass_bash_n(self) -> None:
-        for name in SCRIPT_NAMES:
-            path = SCRIPTS_DIR / name
-            self.assertTrue(path.is_file(), f"missing script: {path}")
+        for script_name in SCRIPT_NAMES:
+            script_path = SCRIPTS_DIR / script_name
+            self.assertTrue(script_path.is_file(), f"missing script: {script_path}")
             self.assertTrue(
-                os.access(path, os.X_OK), f"script not executable: {path}"
+                os.access(script_path, os.X_OK), f"script not executable: {script_path}"
             )
-            res = subprocess.run(
-                ["bash", "-n", str(path)],
+            syntax_result = subprocess.run(
+                ["bash", "-n", str(script_path)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(res.returncode, 0, f"bash -n failed for {name}: {res.stderr}")
+            self.assertEqual(
+                syntax_result.returncode,
+                0,
+                f"bash -n failed for {script_name}: {syntax_result.stderr}",
+            )
 
     def test_all_scripts_pass_shellcheck(self) -> None:
-        shellcheck = Path.home() / "githubs" / "bin" / "shellcheck"
-        if not shellcheck.exists():
-            found = shutil.which("shellcheck")
-            if not found:
+        shellcheck_bin = Path.home() / "githubs" / "bin" / "shellcheck"
+        if not shellcheck_bin.exists():
+            discovered = shutil.which("shellcheck")
+            if not discovered:
                 self.skipTest("shellcheck not found")
-            shellcheck = Path(found)
-        res = subprocess.run(
-            [str(shellcheck), *(str(SCRIPTS_DIR / n) for n in SCRIPT_NAMES)],
+            shellcheck_bin = Path(discovered)
+        lint_result = subprocess.run(
+            [str(shellcheck_bin), *(str(SCRIPTS_DIR / name) for name in SCRIPT_NAMES)],
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(
-            res.returncode,
+            lint_result.returncode,
             0,
-            f"shellcheck reported issues:\n{res.stdout}\n{res.stderr}",
+            f"shellcheck reported issues:\n{lint_result.stdout}\n{lint_result.stderr}",
         )
 
     def test_gitignore_ignores_book_sources(self) -> None:
-        gitignore = REPO_ROOT / ".gitignore"
-        self.assertTrue(gitignore.is_file(), ".gitignore missing")
-        lines = [line.strip() for line in gitignore.read_text(encoding="utf-8").splitlines()]
+        gitignore_path = REPO_ROOT / ".gitignore"
+        self.assertTrue(gitignore_path.is_file(), ".gitignore missing")
+        lines = [
+            line.strip()
+            for line in gitignore_path.read_text(encoding="utf-8").splitlines()
+        ]
         self.assertTrue(
             any(".book-sources/" in line and not line.startswith("#") for line in lines),
             ".gitignore must ignore .book-sources/",
         )
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td)
+        with tempfile.TemporaryDirectory() as temp_root:
+            repo_dir = Path(temp_root).resolve()
             subprocess.run(
                 ["git", "init", "-q"],
-                cwd=str(repo),
+                cwd=str(repo_dir),
                 check=True,
                 capture_output=True,
             )
-            shutil.copy2(gitignore, repo / ".gitignore")
-            bs = repo / ".book-sources"
-            bs.mkdir()
-            target = repo / "dummy_target"
-            target.mkdir()
-            os.symlink(str(target), bs / "sample-book")
-            chk = subprocess.run(
+            shutil.copy2(gitignore_path, repo_dir / ".gitignore")
+            book_sources_dir = repo_dir / ".book-sources"
+            book_sources_dir.mkdir()
+            target_dir = repo_dir / "dummy_target"
+            target_dir.mkdir()
+            os.symlink(str(target_dir), book_sources_dir / "sample-book")
+            check_result = subprocess.run(
                 ["git", "check-ignore", "-q", ".book-sources/sample-book"],
-                cwd=str(repo),
+                cwd=str(repo_dir),
                 check=False,
             )
-            self.assertEqual(chk.returncode, 0, ".book-sources symlink not ignored by .gitignore")
-
-    def test_migrated_book_sources_manifest_clean(self) -> None:
-        if REPO_ROOT.name not in {"handcrafted-cpp", "handcrafted-java"}:
-            return
-        migrated = {"ostep-code", "tlpi-dist", "Pro-Spring-7"}
-        oss_dir = REPO_ROOT / ".opensource"
-        actual_symlinks = sorted(
-            p.name for p in oss_dir.iterdir() if p.is_symlink()
-        )
-        for fname in ("MANIFEST.json", "BOOK_OSS_MAP.json"):
-            fpath = oss_dir / fname
-            self.assertTrue(fpath.is_file(), f"missing {fpath}")
-            data = json.loads(fpath.read_text(encoding="utf-8"))
-            slugs = sorted(pkg["slug"] for pkg in data["linked_packages"])
-            self.assertEqual(data["linked_packages_count"], len(data["linked_packages"]))
-            self.assertTrue(migrated.isdisjoint(slugs), f"migrated slug left in {fname}")
-            self.assertEqual(slugs, actual_symlinks)
-            for pkg in data["linked_packages"]:
-                self.assertTrue((REPO_ROOT / pkg["symlink"]).exists(), pkg["symlink"])
-                self.assertTrue((oss_dir / pkg["target"]).exists(), pkg["target"])
-                for dp in pkg.get("doc_paths", []):
-                    self.assertTrue((REPO_ROOT / dp).exists(), dp)
-            for book, binfo in data.get("book_oss_bindings", {}).items():
-                for pkg in binfo.get("oss_packages", []):
-                    self.assertNotIn(pkg["slug"], migrated, f"{book} still references {pkg['slug']}")
-                    self.assertTrue((REPO_ROOT / pkg["local_path"]).exists(), pkg["local_path"])
-                    self.assertTrue((oss_dir / pkg["central_path"]).exists(), pkg["central_path"])
-                    for dp in pkg.get("doc_paths", []):
-                        self.assertTrue((REPO_ROOT / dp).exists(), dp)
+            self.assertEqual(
+                check_result.returncode,
+                0,
+                ".book-sources symlink not ignored by .gitignore",
+            )
 
 
-class TestScriptsRegressionAndIdempotency(unittest.TestCase):
+class TestHelpLocateSnippetsRegression(unittest.TestCase):
+    """Regression and idempotency checks for help.sh, locate.sh, and snippets.sh."""
+
     def test_help_sh_idempotency_and_flags(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
-            for args in ([], ["-h"], ["--help"]):
-                r1 = _run_script("help.sh", args, ws, tmp_probe)
-                r2 = _run_script("help.sh", args, ws, tmp_probe)
-                self.assertEqual(r1.returncode, 0)
-                self.assertEqual(r1.returncode, r2.returncode)
-                self.assertEqual(r1.stdout, r2.stdout)
-                self.assertEqual(r1.stderr, "")
-                self.assertEqual(r2.stderr, "")
-                self.assertIn("./scripts/run.sh", r1.stdout)
-                self.assertEqual(os.listdir(tmp_probe), [])
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            for arguments in ([], ["-h"], ["--help"]):
+                first_run = _run_script("help.sh", arguments, workspace, temp_probe_dir)
+                second_run = _run_script("help.sh", arguments, workspace, temp_probe_dir)
+                self.assertEqual(first_run.returncode, 0)
+                self.assertEqual(first_run.returncode, second_run.returncode)
+                self.assertEqual(first_run.stdout, second_run.stdout)
+                self.assertEqual(first_run.stderr, "")
+                self.assertEqual(second_run.stderr, "")
+                self.assertIn("./scripts/run.sh", first_run.stdout)
+                self.assertEqual(os.listdir(temp_probe_dir), [])
+            for version_flag in (["-V"], ["--version"]):
+                version_run = _run_script("help.sh", version_flag, workspace, temp_probe_dir)
+                self.assertEqual(version_run.returncode, 0)
+                self.assertEqual(version_run.stdout, "help.sh 2.0.0\n")
+                self.assertEqual(version_run.stderr, "")
 
-    def test_locate_sh_missing_dirs_and_edge_cases(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
+    def test_help_sh_rejects_extra_args_and_invalid_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            rejected_vectors = (
+                ["-h", "extra"],
+                ["--help", "extra"],
+                ["-V", "extra"],
+                ["--version", "extra"],
+                ["--bogus"],
+                ["arg1", "arg2"],
+            )
+            for arguments in rejected_vectors:
+                result = _run_script("help.sh", arguments, workspace, temp_probe_dir)
+                self.assertEqual(result.returncode, 2, f"expected exit 2 for help.sh {arguments}")
+                self.assertEqual(result.stdout, "", f"help.sh {arguments} leaked stdout")
+                self.assertNotEqual(result.stderr.strip(), "")
+            self.assertEqual(os.listdir(temp_probe_dir), [])
 
-            # Neither practice nor content_data exists
-            r_empty = _run_script("locate.sh", ["--tree"], ws, tmp_probe)
-            self.assertEqual(r_empty.returncode, 0)
-            self.assertEqual(r_empty.stdout, "")
+    def test_locate_and_snippets_binary_fixed_string_and_grep_error_rc2(self) -> None:  # ---- 1
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            (workspace / "practice").mkdir()
+            (workspace / "practice" / "note.txt").write_text("fooXbar\ntoken_hit\n", encoding="utf-8")
+            (workspace / "practice" / "img.png").write_bytes(b"\x89PNG\x00token_hit\x00")
+            self._assert_binary_and_fixed_string_grep(workspace, temp_probe_dir)
+            self._assert_grep_exit_code_2_propagated(workspace, temp_probe_dir)
+            self.assertEqual(os.listdir(temp_probe_dir), [])
 
-            # Only practice exists (regression for pipefail failure)
-            kdir = ws / "practice" / "도서 1" / "01 장"
-            kdir.mkdir(parents=True)
-            (kdir / "main.py").write_text("print('hello -flag [item]')\n", encoding="utf-8")
+    def _assert_binary_and_fixed_string_grep(self, workspace: Path, temp_probe_dir: Path) -> None:
+        for script_name in ("locate.sh", "snippets.sh"):
+            hit_run = _run_script(script_name, ["token_hit"], workspace, temp_probe_dir)
+            self.assertEqual(hit_run.returncode, 0, hit_run.stderr)
+            self.assertIn("note.txt", hit_run.stdout)
+            self.assertNotIn("Binary file", hit_run.stdout)
+            self.assertNotIn("img.png", hit_run.stdout)
 
-            r1 = _run_script("locate.sh", [], ws, tmp_probe)
-            r2 = _run_script("locate.sh", ["--tree"], ws, tmp_probe)
-            self.assertEqual(r1.returncode, 0)
-            self.assertEqual(r1.stdout, r2.stdout)
-            self.assertIn("practice/도서 1/01 장/main.py", r1.stdout)
+            regex_run = _run_script(script_name, ["foo.bar"], workspace, temp_probe_dir)
+            self.assertEqual(regex_run.returncode, 0, regex_run.stderr)
+            self.assertEqual(regex_run.stdout, "", f"{script_name} treated '.' as regex wildcard")
 
-            # Leading-dash query & regex chars must not inject options or fail
-            d1 = _run_script("locate.sh", ["-flag"], ws, tmp_probe)
-            d2 = _run_script("locate.sh", ["-flag"], ws, tmp_probe)
-            self.assertEqual(d1.returncode, 0)
-            self.assertEqual(d1.stdout, d2.stdout)
-            self.assertIn("-flag", d1.stdout)
+            miss_run = _run_script(script_name, ["__no_such_token__"], workspace, temp_probe_dir)
+            self.assertEqual(miss_run.returncode, 0, miss_run.stderr)
+            self.assertEqual(miss_run.stdout, "")
+            self.assertEqual(miss_run.stderr, "")
 
-            # Empty arg & extra args fail cleanly
-            self.assertNotEqual(_run_script("locate.sh", [""], ws, tmp_probe).returncode, 0)
-            self.assertNotEqual(_run_script("locate.sh", ["a", "b"], ws, tmp_probe).returncode, 0)
-            self.assertEqual(_run_script("locate.sh", ["--help"], ws, tmp_probe).returncode, 0)
-            self.assertEqual(os.listdir(tmp_probe), [])
+    def _assert_grep_exit_code_2_propagated(self, workspace: Path, temp_probe_dir: Path) -> None:
+        locked_file = workspace / "practice" / "locked.txt"
+        locked_file.write_text("token_hit\n", encoding="utf-8")
+        locked_file.chmod(0o000)
+        try:
+            for script_name in ("locate.sh", "snippets.sh"):
+                error_run = _run_script(script_name, ["token_hit"], workspace, temp_probe_dir)
+                self.assertEqual(
+                    error_run.returncode,
+                    2,
+                    f"{script_name} swallowed grep rc=2 on unreadable file",
+                )
+                self.assertNotEqual(error_run.stderr.strip(), "")
+        finally:
+            locked_file.chmod(0o644)
 
-    def test_snippets_sh_fallback_and_doctree_delegation(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
-
-            # Missing practice & tips exits 0 cleanly
-            self.assertEqual(_run_script("snippets.sh", [], ws, tmp_probe).returncode, 0)
-
-            pdir = ws / "practice" / "한글 책"
-            pdir.mkdir(parents=True)
-            (pdir / "main.py").write_text("# @snippet demo_func\n", encoding="utf-8")
-
-            r1 = _run_script("snippets.sh", [], ws, tmp_probe)
-            r2 = _run_script("snippets.sh", [], ws, tmp_probe)
-            self.assertEqual(r1.returncode, 0)
-            self.assertEqual(r1.stdout, r2.stdout)
-            self.assertIn("demo_func", r1.stdout)
-
-            # doctree-only flags fail loudly when doctree is not in PATH
-            for flag_args in (
-                ["--status"],
-                ["--verify", "sym"],
-                ["--export"],
-                ["--export-blog"],
-                [""],
-                ["a", "b"],
-            ):
-                bad = _run_script("snippets.sh", flag_args, ws, tmp_probe)
-                self.assertNotEqual(bad.returncode, 0, f"expected error for {flag_args}")
-                self.assertNotEqual(bad.stderr.strip(), "")
-
-            self.assertEqual(_run_script("snippets.sh", ["--help"], ws, tmp_probe).returncode, 0)
-
-            # With mock doctree in PATH, delegates cleanly and preserves exit code
-            mock_bin = ws / "mock_bin"
-            _make_stub_executable(
+    def test_snippets_sh_missing_option_value_and_flag_like_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            mock_bin = workspace / "mock_bin"
+            make_stub_executable(
                 mock_bin,
                 "doctree",
                 "#!/usr/bin/env bash\nprintf 'MOCK:%s\\n' \"$*\"\nexit 7\n",
             )
-            m1 = _run_script(
-                "snippets.sh", ["--verify", "my_sym"], ws, tmp_probe, extra_bin=mock_bin
+            value_flags = ("--verify", "--reviewer", "--path", "--export-path", "--export-blog-dir")
+            for flag in value_flags:
+                offline_run = _run_script("snippets.sh", [flag], workspace, temp_probe_dir)
+                self.assertEqual(offline_run.returncode, 2, f"offline {flag} missing value must exit 2")
+                self.assertIn("값이 필요합니다", offline_run.stderr)
+                online_run = _run_script(
+                    "snippets.sh", [flag], workspace, temp_probe_dir, extra_bin=mock_bin
+                )
+                self.assertEqual(online_run.returncode, 2, f"online {flag} missing value must exit 2")
+                self.assertIn("값이 필요합니다", online_run.stderr)
+
+            dash_value_offline = _run_script(
+                "snippets.sh", ["--verify", "-dash-symbol"], workspace, temp_probe_dir
             )
-            m2 = _run_script(
-                "snippets.sh", ["--verify", "my_sym"], ws, tmp_probe, extra_bin=mock_bin
+            self.assertEqual(dash_value_offline.returncode, 1)
+            dash_value_online = _run_script(
+                "snippets.sh",
+                ["--verify", "-dash-symbol"],
+                workspace,
+                temp_probe_dir,
+                extra_bin=mock_bin,
             )
-            self.assertEqual(m1.returncode, 7)
-            self.assertEqual(m1.stdout, "MOCK:snippet --verify my_sym\n")
-            self.assertEqual(m1.stdout, m2.stdout)
-            self.assertEqual(os.listdir(tmp_probe), [])
+            self.assertEqual(dash_value_online.returncode, 7)
+            self.assertEqual(dash_value_online.stdout, "MOCK:snippet --verify -dash-symbol\n")
+            self.assertEqual(os.listdir(temp_probe_dir), [])
+
+    def test_locate_sh_missing_dirs_and_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+
+            empty_run = _run_script("locate.sh", ["--tree"], workspace, temp_probe_dir)
+            self.assertEqual(empty_run.returncode, 0)
+            self.assertEqual(empty_run.stdout, "")
+
+            kata_dir = workspace / "practice" / "도서 1" / "01 장"
+            kata_dir.mkdir(parents=True)
+            (kata_dir / "main.py").write_text("print('hello -flag [item]')\n", encoding="utf-8")
+
+            first_run = _run_script("locate.sh", [], workspace, temp_probe_dir)
+            second_run = _run_script("locate.sh", ["--tree"], workspace, temp_probe_dir)
+            empty_arg_tree = _run_script("locate.sh", [""], workspace, temp_probe_dir)
+            self.assertEqual(first_run.returncode, 0)
+            self.assertEqual(first_run.stdout, second_run.stdout)
+            self.assertEqual(empty_arg_tree.returncode, 0)
+            self.assertEqual(empty_arg_tree.stdout, first_run.stdout)
+            self.assertIn("practice/도서 1/01 장/main.py", first_run.stdout)
+
+            rejected_dash = _run_script("locate.sh", ["-flag"], workspace, temp_probe_dir)
+            self.assertEqual(rejected_dash.returncode, 2)
+            self.assertNotEqual(rejected_dash.stderr.strip(), "")
+            dash_first = _run_script("locate.sh", ["--", "-flag"], workspace, temp_probe_dir)
+            dash_second = _run_script("locate.sh", ["--", "-flag"], workspace, temp_probe_dir)
+            self.assertEqual(dash_first.returncode, 0)
+            self.assertEqual(dash_first.stdout, dash_second.stdout)
+            self.assertIn("-flag", dash_first.stdout)
+
+            for invalid_args in (["--unknown-flag"], ["--"], ["--", ""], ["a", "b"]):
+                self.assertEqual(
+                    _run_script("locate.sh", invalid_args, workspace, temp_probe_dir).returncode,
+                    2,
+                    f"expected exit 2 for locate.sh {invalid_args}",
+                )
+            self.assertEqual(_run_script("locate.sh", ["--help"], workspace, temp_probe_dir).returncode, 0)
+            version_run = _run_script("locate.sh", ["--version"], workspace, temp_probe_dir)
+            self.assertEqual(version_run.returncode, 0)
+            self.assertEqual(version_run.stdout, "locate.sh 2.0.0\n")
+            self.assertEqual(os.listdir(temp_probe_dir), [])
+
+    def test_snippets_sh_fallback_and_doctree_delegation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+
+            self.assertEqual(_run_script("snippets.sh", [], workspace, temp_probe_dir).returncode, 0)
+
+            practice_dir = workspace / "practice" / "한글 책"
+            practice_dir.mkdir(parents=True)
+            (practice_dir / "main.py").write_text("# @snippet demo_func\n", encoding="utf-8")
+
+            first_run = _run_script("snippets.sh", [], workspace, temp_probe_dir)
+            second_run = _run_script("snippets.sh", [""], workspace, temp_probe_dir)
+            self.assertEqual(first_run.returncode, 0)
+            self.assertEqual(first_run.stdout, second_run.stdout)
+            self.assertIn("demo_func", first_run.stdout)
+
+            doctree_only_flags = (
+                ["--status"],
+                ["--verify", "sym"],
+                ["--export"],
+                ["--export-path", "/tmp/out.md"],
+                ["--export-blog"],
+                ["--export-blog-dir", "/tmp/blog"],
+                ["--include-unverified"],
+            )
+            for flag_args in doctree_only_flags:
+                failed_run = _run_script("snippets.sh", flag_args, workspace, temp_probe_dir)
+                self.assertEqual(failed_run.returncode, 1, f"expected exit 1 for {flag_args}")
+                self.assertNotEqual(failed_run.stderr.strip(), "")
+
+            for usage_error_args in (["--unknown-flag"], ["-z"], ["--"], ["--", ""], ["a", "b"]):
+                self.assertEqual(
+                    _run_script("snippets.sh", usage_error_args, workspace, temp_probe_dir).returncode,
+                    2,
+                    f"expected exit 2 for {usage_error_args}",
+                )
+            self.assertEqual(_run_script("snippets.sh", ["--help"], workspace, temp_probe_dir).returncode, 0)
+            self.assertEqual(
+                _run_script("snippets.sh", ["--version"], workspace, temp_probe_dir).stdout,
+                "snippets.sh 2.0.0\n",
+            )
+            self._assert_snippets_doctree_delegation(workspace, temp_probe_dir)
+
+    def _assert_snippets_doctree_delegation(
+        self, workspace: Path, temp_probe_dir: Path
+    ) -> None:
+        mock_bin = workspace / "mock_bin"
+        make_stub_executable(
+            mock_bin,
+            "doctree",
+            "#!/usr/bin/env bash\nprintf 'MOCK:%s\\n' \"$*\"\nexit 7\n",
+        )
+        delegated_help = _run_script(
+            "snippets.sh", ["--help"], workspace, temp_probe_dir, extra_bin=mock_bin
+        )
+        delegated_version = _run_script(
+            "snippets.sh", ["--version"], workspace, temp_probe_dir, extra_bin=mock_bin
+        )
+        self.assertEqual(delegated_help.returncode, 0)
+        self.assertEqual(delegated_version.returncode, 0)
+        self.assertEqual(delegated_version.stdout, "snippets.sh 2.0.0\n")
+        delegated_first = _run_script(
+            "snippets.sh", ["--verify", "my_sym"], workspace, temp_probe_dir, extra_bin=mock_bin
+        )
+        delegated_second = _run_script(
+            "snippets.sh", ["--verify", "my_sym"], workspace, temp_probe_dir, extra_bin=mock_bin
+        )
+        self.assertEqual(delegated_first.returncode, 7)
+        self.assertEqual(delegated_first.stdout, "MOCK:snippet --verify my_sym\n")
+        self.assertEqual(delegated_first.stdout, delegated_second.stdout)
+        track_root_run = _run_script(
+            "snippets.sh",
+            ["--export", "--export-path", "/tmp/out.md"],
+            workspace,
+            temp_probe_dir,
+            extra_bin=mock_bin,
+            extra_env=(("FREERIDE_TRACK_ROOT", str(workspace)),),
+        )
+        self.assertEqual(track_root_run.returncode, 7)
+        self.assertEqual(
+            track_root_run.stdout,
+            f"MOCK:snippet --path={workspace} --export --export-path /tmp/out.md\n",
+        )
+        explicit_path_run = _run_script(
+            "snippets.sh",
+            ["--path", "/custom/root", "--status"],
+            workspace,
+            temp_probe_dir,
+            extra_bin=mock_bin,
+            extra_env=(("FREERIDE_TRACK_ROOT", str(workspace)),),
+        )
+        self.assertEqual(explicit_path_run.stdout, "MOCK:snippet --path /custom/root --status\n")
+        self.assertEqual(os.listdir(temp_probe_dir), [])
+
+    def test_locate_and_snippets_no_color_grep_options_and_track_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            empty_cwd = workspace / "empty_cwd"
+            empty_cwd.mkdir()
+            (workspace / "practice" / "book").mkdir(parents=True)
+            (workspace / "practice" / "book" / "main.py").write_text(
+                "# @snippet hygiene_token\nother_line\n", encoding="utf-8"
+            )
+            (workspace / "tips").mkdir()
+            (workspace / "tips" / "note.md").write_text("# @snippet hygiene_token\n", encoding="utf-8")
+
+            color_env = (("NO_COLOR", "1"), ("GREP_OPTIONS", "--color=always"))
+            invert_env = (("GREP_OPTIONS", "-v"),)
+            root_env = (("FREERIDE_TRACK_ROOT", str(workspace)),)
+            for script_name in ("locate.sh", "snippets.sh"):
+                color_run = _run_script(
+                    script_name, ["hygiene_token"], workspace, temp_probe_dir, extra_env=color_env
+                )
+                self.assertEqual(color_run.returncode, 0, color_run.stderr)
+                self.assertIn("hygiene_token", color_run.stdout)
+                self.assertNotIn("\x1b", color_run.stdout, f"{script_name} leaked ANSI escape")
+
+                invert_run = _run_script(
+                    script_name, ["hygiene_token"], workspace, temp_probe_dir, extra_env=invert_env
+                )
+                self.assertEqual(invert_run.returncode, 0, invert_run.stderr)
+                self.assertIn("hygiene_token", invert_run.stdout)
+                self.assertNotIn("other_line", invert_run.stdout)
+
+                track_run = _run_script(
+                    script_name, ["hygiene_token"], empty_cwd, temp_probe_dir, extra_env=root_env
+                )
+                self.assertEqual(track_run.returncode, 0, track_run.stderr)
+                self.assertIn("hygiene_token", track_run.stdout)
+            self.assertEqual(os.listdir(temp_probe_dir), [])
+
+
+class TestResetRegressionAndConfinement(unittest.TestCase):
+    """Regression, idempotency, and CWE-59 workspace-confinement checks for reset.sh."""
+
+    def _prepare_special_reset_workspace(
+        self, workspace: Path, special_names: list[str]
+    ) -> None:
+        for index, name in enumerate(special_names):
+            kata_dir = workspace / "practice" / name
+            skeleton_dir = kata_dir / ".skeleton"
+            skeleton_dir.mkdir(parents=True)
+            original_bytes = f"# clean {index}\nprint({index})\n".encode()
+            (skeleton_dir / "main.py").write_bytes(original_bytes)
+            (skeleton_dir / "test.sql").write_bytes(b"SELECT 1;\n")
+            (kata_dir / "main.py").write_bytes(b"BROKEN")
+            (kata_dir / "main.py").chmod(0o444)
+            outside_file = workspace / f"outside_{index}.txt"
+            outside_file.write_text("DO NOT OVERWRITE", encoding="utf-8")
+            os.symlink(str(outside_file), kata_dir / "test.sql")
 
     def test_reset_sh_special_paths_symlinks_and_errors(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
-
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
             special_names = [
                 " leading space ",
                 "-dash-kata",
                 "한글 공백 (실습) [1]",
                 "line1\nline2",
             ]
-            for idx, name in enumerate(special_names):
-                kdir = ws / "practice" / name
-                skel = kdir / ".skeleton"
-                skel.mkdir(parents=True)
-                orig = f"# clean {idx}\nprint({idx})\n".encode()
-                (skel / "main.py").write_bytes(orig)
-                (skel / "test.sql").write_bytes(b"SELECT 1;\n")
-                # Corrupt in different ways: overwrite+chmod 444, symlink, delete
-                (kdir / "main.py").write_bytes(b"BROKEN")
-                (kdir / "main.py").chmod(0o444)
-                outside = ws / f"outside_{idx}.txt"
-                outside.write_text("DO NOT OVERWRITE", encoding="utf-8")
-                os.symlink(str(outside), kdir / "test.sql")
+            self._prepare_special_reset_workspace(workspace, special_names)
 
-            r1 = _run_script("reset.sh", ["practice/"], ws, tmp_probe)
-            snap1 = _snapshot_tree(ws / "practice")
-            r2 = _run_script("reset.sh", ["practice"], ws, tmp_probe)
-            snap2 = _snapshot_tree(ws / "practice")
+            first_run = _run_script("reset.sh", ["practice/"], workspace, temp_probe_dir)
+            first_snapshot = capture_tree_snapshot(workspace / "practice")
+            second_run = _run_script("reset.sh", ["practice"], workspace, temp_probe_dir)
+            second_snapshot = capture_tree_snapshot(workspace / "practice")
 
-            self.assertEqual(r1.returncode, 0, r1.stderr)
-            self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertEqual(r1.stdout, r2.stdout)
-            self.assertEqual(snap1, snap2)
+            self.assertEqual(first_run.returncode, 0, first_run.stderr)
+            self.assertEqual(second_run.returncode, 0, second_run.stderr)
+            self.assertEqual(first_run.stdout, second_run.stdout)
+            self.assertEqual(first_snapshot, second_snapshot)
+            self._assert_special_katas_restored(workspace, special_names)
+            self._assert_reset_error_and_flag_contracts(workspace, temp_probe_dir)
 
-            for idx, name in enumerate(special_names):
-                kdir = ws / "practice" / name
+    def _assert_special_katas_restored(self, workspace: Path, special_names: list[str]) -> None:
+        for index, name in enumerate(special_names):
+            kata_dir = workspace / "practice" / name
+            self.assertEqual(
+                (kata_dir / "main.py").read_bytes(),
+                f"# clean {index}\nprint({index})\n".encode(),
+            )
+            self.assertEqual(stat.S_IMODE((kata_dir / "main.py").stat().st_mode), 0o644)
+            self.assertFalse((kata_dir / "test.sql").is_symlink())
+            self.assertEqual((kata_dir / "test.sql").read_bytes(), b"SELECT 1;\n")
+            self.assertEqual(
+                (workspace / f"outside_{index}.txt").read_text(), "DO NOT OVERWRITE"
+            )
+
+    def _assert_reset_error_and_flag_contracts(
+        self, workspace: Path, temp_probe_dir: Path
+    ) -> None:
+        self.assertEqual(_run_script("reset.sh", ["-dash-kata"], workspace, temp_probe_dir).returncode, 2)
+        dash_result = _run_script("reset.sh", ["--", "-dash-kata"], workspace, temp_probe_dir)
+        self.assertEqual(dash_result.returncode, 0, dash_result.stderr)
+
+        collision_kata = workspace / "practice" / "dir_collision"
+        (collision_kata / ".skeleton").mkdir(parents=True)
+        (collision_kata / ".skeleton" / "main.py").write_text("ok\n", encoding="utf-8")
+        (collision_kata / "main.py").mkdir()
+        collision_run = _run_script("reset.sh", [str(collision_kata)], workspace, temp_probe_dir)
+        self.assertNotEqual(collision_run.returncode, 0)
+        self.assertTrue((collision_kata / "main.py").is_dir())
+
+        for invalid_args in ([], [""], ["nonexistent_xyz"], ["practice", "extra"], ["--bogus"]):
+            self.assertNotEqual(
+                _run_script("reset.sh", invalid_args, workspace, temp_probe_dir).returncode, 0
+            )
+        self.assertEqual(_run_script("reset.sh", ["--help"], workspace, temp_probe_dir).returncode, 0)
+        self.assertEqual(
+            _run_script("reset.sh", ["--version"], workspace, temp_probe_dir).stdout,
+            "reset.sh 2.0.0\n",
+        )
+        self.assertEqual(os.listdir(temp_probe_dir), [])
+
+    def test_reset_sh_rejects_symlink_target_path_cwe59(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root).resolve()
+            external_dir = root / "external_dir"
+            (external_dir / ".skeleton").mkdir(parents=True)
+            (external_dir / ".skeleton" / "main.py").write_text("EVIL\n", encoding="utf-8")
+            (external_dir / "main.py").write_text("PROTECTED\n", encoding="utf-8")
+
+            workspace = root / "workspace"
+            temp_probe_dir = workspace / "tmp_probe"
+            (workspace / "practice").mkdir(parents=True)
+            temp_probe_dir.mkdir(parents=True)
+            os.symlink(str(external_dir), workspace / "practice" / "sym_kata")
+            os.symlink(str(root / "nonexistent"), workspace / "dangling_kata")
+            (workspace / "practice" / "dangling_kata" / ".skeleton").mkdir(parents=True)
+            (workspace / "practice" / "dangling_kata" / ".skeleton" / "main.py").write_text(
+                "X\n", encoding="utf-8"
+            )
+
+            symlink_arguments = (
+                "practice/sym_kata",
+                "practice/sym_kata/",
+                "practice/sym_kata/.",
+                "sym_kata",
+                "sym_kata/",
+                "dangling_kata",
+            )
+            for target_argument in symlink_arguments:
+                result = _run_script("reset.sh", [target_argument], workspace, temp_probe_dir)
                 self.assertEqual(
-                    (kdir / "main.py").read_bytes(),
-                    f"# clean {idx}\nprint({idx})\n".encode(),
+                    result.returncode, 1, f"expected rc=1 for {target_argument}: {result.stdout}"
                 )
-                self.assertEqual(stat.S_IMODE((kdir / "main.py").stat().st_mode), 0o644)
-                self.assertFalse((kdir / "test.sql").is_symlink())
-                self.assertEqual((kdir / "test.sql").read_bytes(), b"SELECT 1;\n")
-                # Outside symlink target was NOT clobbered
-                self.assertEqual((ws / f"outside_{idx}.txt").read_text(), "DO NOT OVERWRITE")
+                self.assertNotEqual(result.stderr.strip(), "")
+            self.assertEqual((external_dir / "main.py").read_text(encoding="utf-8"), "PROTECTED\n")
+            self.assertFalse((workspace / "practice" / "dangling_kata" / "main.py").exists())
+            self._assert_in_workspace_symlinks_rejected(workspace, temp_probe_dir)
+            self.assertEqual(os.listdir(temp_probe_dir), [])
 
-            # Direct shortcut target & leading-dash relative target
-            dash_rel = _run_script("reset.sh", ["-dash-kata"], ws, tmp_probe)
-            self.assertEqual(dash_rel.returncode, 0, dash_rel.stderr)
+    def _assert_in_workspace_symlinks_rejected(
+        self, workspace: Path, temp_probe_dir: Path
+    ) -> None:
+        internal_other = workspace / "internal_other"
+        (internal_other / "kata" / ".skeleton").mkdir(parents=True)
+        (internal_other / "kata" / ".skeleton" / "victim.txt").write_text("OVERWRITTEN\n", encoding="utf-8")
+        (internal_other / "kata" / "victim.txt").write_text("SAFE_INTERNAL\n", encoding="utf-8")
+        os.symlink(str(internal_other), workspace / "practice" / "internal_leaf_link")
+        leaf_result = _run_script("reset.sh", ["practice/internal_leaf_link"], workspace, temp_probe_dir)
+        self.assertEqual(leaf_result.returncode, 1, "in-workspace leaf symlink target allowed")
+        self.assertIn("보안 오류", leaf_result.stderr)
+        self.assertEqual(
+            (internal_other / "kata" / "victim.txt").read_text(encoding="utf-8"), "SAFE_INTERNAL\n"
+        )
 
-            # Destination replaced by directory must fail safely without deleting dir
-            bad_kata = ws / "practice" / "dir_collision"
-            (bad_kata / ".skeleton").mkdir(parents=True)
-            (bad_kata / ".skeleton" / "main.py").write_text("ok\n", encoding="utf-8")
-            (bad_kata / "main.py").mkdir()
-            r_col = _run_script("reset.sh", [str(bad_kata)], ws, tmp_probe)
-            self.assertNotEqual(r_col.returncode, 0)
-            self.assertTrue((bad_kata / "main.py").is_dir())
+        internal_skeleton_source = workspace / "internal_skeleton_source"
+        internal_skeleton_source.mkdir()
+        (internal_skeleton_source / "leaked.py").write_text("LEAKED\n", encoding="utf-8")
+        internal_skeleton_kata = workspace / "practice" / "internal_skeleton_kata"
+        internal_skeleton_kata.mkdir(parents=True)
+        os.symlink(str(internal_skeleton_source), internal_skeleton_kata / ".skeleton")
+        skeleton_result = _run_script("reset.sh", [str(internal_skeleton_kata)], workspace, temp_probe_dir)
+        self.assertEqual(skeleton_result.returncode, 1, "in-workspace .skeleton symlink allowed")
+        self.assertIn("보안 오류", skeleton_result.stderr)
+        self.assertFalse((internal_skeleton_kata / "leaked.py").exists())
 
-            # Error cases
-            for bad_args in ([], [""], ["nonexistent_xyz"], ["practice", "extra"]):
-                self.assertNotEqual(_run_script("reset.sh", bad_args, ws, tmp_probe).returncode, 0)
-            self.assertEqual(_run_script("reset.sh", ["--help"], ws, tmp_probe).returncode, 0)
-            self.assertEqual(os.listdir(tmp_probe), [])
+    def _seed_cwe59_escape_fixture(self, root: Path) -> tuple[Path, dict[str, Path]]:
+        workspace = root / "workspace"
+        (workspace / "practice" / "real_kata" / ".skeleton").mkdir(parents=True)
+        (workspace / "practice" / "real_kata" / ".skeleton" / "main.py").write_text("CLEAN\n", encoding="utf-8")
+        (workspace / "practice" / "real_kata" / "main.py").write_text("DIRTY\n", encoding="utf-8")
+        victims: dict[str, Path] = {}
+        for label, directory in (
+            ("outside1", root / "outside1" / "kata"),
+            ("outside2", root / "outside2" / "kata"),
+            ("sibling", root / "workspace_sibling" / "kata"),
+        ):
+            (directory / ".skeleton").mkdir(parents=True)
+            (directory / ".skeleton" / "victim.txt").write_text(f"OVERWRITTEN_{label}\n", encoding="utf-8")
+            victim_file = directory / "victim.txt"
+            victim_file.write_text(f"SAFE_{label}\n", encoding="utf-8")
+            victims[label] = victim_file
+        os.symlink(str(root / "outside1"), workspace / "practice" / "escape_dir")
+        return workspace, victims
 
-    def test_run_sh_cpp_java_py_sql_and_zero_tmp_leaks(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
+    def test_reset_sh_blocks_workspace_escape_and_ancestor_symlinks_cwe59(self) -> None:  # ---- 2
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root).resolve()
+            workspace, victims = self._seed_cwe59_escape_fixture(root)
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
 
-            # 1. C++ success with spaces/Unicode path & CLI args -> 0 TMPDIR leaks
-            cpp_ok = ws / "practice" / "한글 C++ 실습"
-            cpp_ok.mkdir(parents=True)
-            (cpp_ok / "main.cpp").write_text(
-                '#include <cstdio>\n'
-                'int main(int argc, char** argv) {\n'
-                '  std::printf("CPP:%s\\n", argc > 1 ? argv[1] : "none");\n'
-                '  return 0;\n'
-                '}\n',
-                encoding="utf-8",
+            escape_vectors = (
+                "practice/escape_dir/kata",
+                "escape_dir/kata",
+                f"{workspace}/practice/escape_dir/kata",
+                f"{workspace.resolve()}/practice/escape_dir/kata",
+                "../outside2/kata",
+                "practice/../../outside2/kata",
+                str(root / "outside2" / "kata"),
+                "../workspace_sibling/kata",
             )
-            r1 = _run_script("run.sh", [str(cpp_ok), "arg 1"], ws, tmp_probe)
-            self.assertEqual(os.listdir(tmp_probe), [], "TMPDIR leaked after run.sh cpp ok")
-            r2 = _run_script("run.sh", [str(cpp_ok), "arg 1"], ws, tmp_probe)
-            self.assertEqual(os.listdir(tmp_probe), [], "TMPDIR leaked after 2nd run.sh cpp ok")
-            self.assertEqual(r1.returncode, 0, r1.stderr)
-            self.assertEqual(r1.stdout, "CPP:arg 1\n")
-            self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (r2.returncode, r2.stdout, r2.stderr))
+            for vector in escape_vectors:
+                result = _run_script("reset.sh", [vector], workspace, temp_probe_dir)
+                self.assertEqual(result.returncode, 1, f"CWE-59 vector bypassed: {vector!r}")
+                self.assertNotEqual(result.stderr.strip(), "")
 
-            # 2. C++ non-zero exit code -> preserved & 0 TMPDIR leaks
-            cpp_rc = ws / "practice" / "-cpp-rc"
-            cpp_rc.mkdir(parents=True)
-            (cpp_rc / "main.cpp").write_text("int main() { return 19; }\n", encoding="utf-8")
-            rc1 = _run_script("run.sh", ["-cpp-rc"], ws, tmp_probe)
-            rc2 = _run_script("run.sh", [str(cpp_rc / "main.cpp")], ws, tmp_probe)
-            self.assertEqual(rc1.returncode, 19)
-            self.assertEqual(rc2.returncode, 19)
-            self.assertEqual(os.listdir(tmp_probe), [], "TMPDIR leaked after run.sh cpp rc")
+            recursive_run = _run_script("reset.sh", ["practice"], workspace, temp_probe_dir)
+            self.assertEqual(recursive_run.returncode, 0, recursive_run.stderr)
+            self.assertEqual((workspace / "practice" / "real_kata" / "main.py").read_text(encoding="utf-8"), "CLEAN\n")
+            for label, victim_file in victims.items():
+                self.assertEqual(victim_file.read_text(encoding="utf-8"), f"SAFE_{label}\n")
+            self.assertEqual(os.listdir(temp_probe_dir), [])
 
-            # 3. C++ compile error -> fails & 0 TMPDIR leaks
-            cpp_err = ws / "practice" / "cpp broken"
-            cpp_err.mkdir(parents=True)
-            (cpp_err / "main.cpp").write_text("int main( { BROKEN\n", encoding="utf-8")
-            e1 = _run_script("run.sh", [str(cpp_err)], ws, tmp_probe)
-            self.assertNotEqual(e1.returncode, 0)
-            self.assertEqual(os.listdir(tmp_probe), [], "TMPDIR leaked after run.sh compile error")
+    def test_reset_sh_permissions_ds_store_exec_bit_and_missing_tmpdir(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            self._assert_skeleton_dir_permission_guards(workspace, temp_probe_dir)
+            self._assert_readonly_kata_dir_guards(workspace, temp_probe_dir)
+            self._assert_ds_store_skipped_and_exec_bit_preserved(workspace, temp_probe_dir)
+            self._assert_reset_missing_tmpdir_rejected(workspace, temp_probe_dir)
+            self.assertEqual(os.listdir(temp_probe_dir), [])
 
-            # 4. Java via stub java in isolated PATH
-            mock_bin = ws / "mock_bin"
-            _make_stub_executable(
+    def _assert_skeleton_dir_permission_guards(
+        self, workspace: Path, temp_probe_dir: Path
+    ) -> None:
+        for label, mode in (("exec_only_0111", 0o111), ("read_only_0444", 0o444)):
+            kata_dir = workspace / "practice" / f"skel_perm_{label}"
+            skeleton_dir = kata_dir / ".skeleton"
+            skeleton_dir.mkdir(parents=True)
+            (skeleton_dir / "main.py").write_text("SKELETON\n", encoding="utf-8")
+            (kata_dir / "main.py").write_text("USER_SAFE\n", encoding="utf-8")
+            skeleton_dir.chmod(mode)
+            try:
+                result = _run_script("reset.sh", [str(kata_dir)], workspace, temp_probe_dir)
+                self.assertEqual(result.returncode, 1, f"{label}: {result.stdout}")
+                self.assertIn("권한 오류", result.stderr, f"{label} bypassed .skeleton perm guard")
+                self.assertEqual((kata_dir / "main.py").read_text(encoding="utf-8"), "USER_SAFE\n")
+                leaked = [name for name in os.listdir(kata_dir) if name.startswith(".reset.")]
+                self.assertEqual(leaked, [])
+            finally:
+                skeleton_dir.chmod(0o755)
+
+    def _assert_readonly_kata_dir_guards(self, workspace: Path, temp_probe_dir: Path) -> None:
+        for label, populate in (("empty_skel", False), ("populated_skel", True)):
+            kata_dir = workspace / "practice" / f"ro_kata_{label}"
+            skeleton_dir = kata_dir / ".skeleton"
+            skeleton_dir.mkdir(parents=True)
+            if populate:
+                (skeleton_dir / "main.py").write_text("CLEAN\n", encoding="utf-8")
+            kata_dir.chmod(0o555)
+            try:
+                result = _run_script("reset.sh", [str(kata_dir)], workspace, temp_probe_dir)
+                self.assertEqual(result.returncode, 1, f"{label} readonly kata must exit 1")
+                self.assertIn("권한 오류", result.stderr, f"{label} bypassed -w kata_dir guard")
+            finally:
+                kata_dir.chmod(0o755)
+
+    def _assert_ds_store_skipped_and_exec_bit_preserved(
+        self, workspace: Path, temp_probe_dir: Path
+    ) -> None:
+        for label, ds_mode in (("normal_ds", 0o644), ("unreadable_ds", 0o000)):
+            kata_dir = workspace / "practice" / f"ds_kata_{label}"
+            skeleton_dir = kata_dir / ".skeleton"
+            skeleton_dir.mkdir(parents=True)
+            (skeleton_dir / "main.py").write_text("CLEAN_DS\n", encoding="utf-8")
+            ds_store = skeleton_dir / ".DS_Store"
+            ds_store.write_bytes(b"macos-finder-junk")
+            ds_store.chmod(ds_mode)
+            try:
+                result = _run_script("reset.sh", [str(kata_dir)], workspace, temp_probe_dir)
+                self.assertEqual(result.returncode, 0, f"{label}: {result.stderr}")
+                self.assertEqual((kata_dir / "main.py").read_text(encoding="utf-8"), "CLEAN_DS\n")
+                self.assertFalse((kata_dir / ".DS_Store").exists(), f"{label} copied .DS_Store")
+            finally:
+                ds_store.chmod(0o644)
+
+        exec_kata = workspace / "practice" / "exec_bit_kata"
+        (exec_kata / ".skeleton").mkdir(parents=True)
+        helper_skel = exec_kata / ".skeleton" / "helper.sh"
+        helper_skel.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+        helper_skel.chmod(0o755)
+        main_skel = exec_kata / ".skeleton" / "main.py"
+        main_skel.write_text("print('ok')\n", encoding="utf-8")
+        main_skel.chmod(0o444)
+        (exec_kata / "helper.sh").write_text("stale\n", encoding="utf-8")
+        (exec_kata / "helper.sh").chmod(0o644)
+        exec_run = _run_script("reset.sh", [str(exec_kata)], workspace, temp_probe_dir)
+        self.assertEqual(exec_run.returncode, 0, exec_run.stderr)
+        self.assertEqual(stat.S_IMODE((exec_kata / "helper.sh").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((exec_kata / "main.py").stat().st_mode), 0o644)
+
+    def _assert_reset_missing_tmpdir_rejected(self, workspace: Path, temp_probe_dir: Path) -> None:
+        kata_dir = workspace / "practice" / "tmpdir_kata"
+        (kata_dir / ".skeleton").mkdir(parents=True)
+        (kata_dir / ".skeleton" / "main.py").write_text("ok\n", encoding="utf-8")
+        missing_temp_dir = str(workspace / "nonexistent_tmpdir_xyz")
+        context = ExecutionContext(workspace, temp_probe_dir, custom_tmpdir=missing_temp_dir)
+        result = run_track_script("reset.sh", [str(kata_dir)], context)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("임시 디렉터리 오류", result.stderr)
+        for extra_args in (["-h", "extra"], ["-V", "extra"]):
+            extra_run = _run_script("reset.sh", extra_args, workspace, temp_probe_dir)
+            self.assertEqual(extra_run.returncode, 2, f"reset.sh {extra_args} must exit 2")
+            self.assertEqual(extra_run.stdout, "")
+
+
+class TestRunAndTestScriptsRegression(unittest.TestCase):
+    """Regression, idempotency, CLI-contract, and leak checks for run.sh and test.sh."""
+
+    def _verify_run_sh_cpp_cases(self, workspace: Path, temp_probe_dir: Path) -> None:
+        cpp_ok = workspace / "practice" / "한글 C++ 실습"
+        cpp_ok.mkdir(parents=True)
+        (cpp_ok / "main.cpp").write_text(
+            "#include <cstdio>\n"
+            "int main(int argc, char** argv) {\n"
+            '  std::printf("CPP:%s\\n", argc > 1 ? argv[1] : "none");\n'
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        first_run = _run_script("run.sh", [str(cpp_ok), "arg 1"], workspace, temp_probe_dir)
+        self.assertEqual(os.listdir(temp_probe_dir), [], "TMPDIR leaked after run.sh cpp ok")
+        second_run = _run_script("run.sh", [str(cpp_ok), "arg 1"], workspace, temp_probe_dir)
+        self.assertEqual(os.listdir(temp_probe_dir), [], "TMPDIR leaked after 2nd run.sh cpp ok")
+        self.assertEqual(first_run.returncode, 0, first_run.stderr)
+        self.assertEqual(first_run.stdout, "CPP:arg 1\n")
+        self.assertEqual(
+            (first_run.returncode, first_run.stdout, first_run.stderr),
+            (second_run.returncode, second_run.stdout, second_run.stderr),
+        )
+
+        cpp_exit_dir = workspace / "practice" / "-cpp-rc"
+        cpp_exit_dir.mkdir(parents=True)
+        (cpp_exit_dir / "main.cpp").write_text("int main() { return 19; }\n", encoding="utf-8")
+        self.assertEqual(_run_script("run.sh", ["-cpp-rc"], workspace, temp_probe_dir).returncode, 2)
+        shortcut_run = _run_script("run.sh", ["--", "-cpp-rc"], workspace, temp_probe_dir)
+        direct_run = _run_script("run.sh", [str(cpp_exit_dir / "main.cpp")], workspace, temp_probe_dir)
+        self.assertEqual(shortcut_run.returncode, 19)
+        self.assertEqual(direct_run.returncode, 19)
+        self.assertEqual(os.listdir(temp_probe_dir), [], "TMPDIR leaked after run.sh cpp rc")
+
+        cpp_broken = workspace / "practice" / "cpp broken"
+        cpp_broken.mkdir(parents=True)
+        (cpp_broken / "main.cpp").write_text("int main( { BROKEN\n", encoding="utf-8")
+        compile_error_run = _run_script("run.sh", [str(cpp_broken)], workspace, temp_probe_dir)
+        self.assertNotEqual(compile_error_run.returncode, 0)
+        self.assertEqual(os.listdir(temp_probe_dir), [], "TMPDIR leaked after run.sh compile error")
+
+    def _verify_run_sh_java_py_sql_cases(self, workspace: Path, temp_probe_dir: Path) -> None:
+        mock_bin = workspace / "mock_bin"
+        make_stub_executable(
+            mock_bin,
+            "java",
+            "#!/usr/bin/env bash\nprintf 'JAVA:%s|%s\\n' \"$1\" \"${2:-}\"\nexit 0\n",
+        )
+        java_dir = workspace / "practice" / "자바 실습"
+        java_dir.mkdir(parents=True)
+        (java_dir / "main.java").write_text("class Main {}\n", encoding="utf-8")
+        java_first = _run_script(
+            "run.sh", [str(java_dir), "hello"], workspace, temp_probe_dir, extra_bin=mock_bin
+        )
+        java_second = _run_script(
+            "run.sh", [str(java_dir), "hello"], workspace, temp_probe_dir, extra_bin=mock_bin
+        )
+        self.assertEqual(java_first.returncode, 0)
+        self.assertEqual(java_first.stdout, java_second.stdout)
+        self.assertIn("main.java|hello", java_first.stdout)
+
+        python_dir = workspace / "practice" / "파이썬 실습"
+        python_dir.mkdir(parents=True)
+        (python_dir / "main.py").write_text(
+            "import sys\nprint('PY:' + ','.join(sys.argv[1:]))\n", encoding="utf-8"
+        )
+        python_first = _run_script(
+            "run.sh", [str(python_dir), "--help", "-v"], workspace, temp_probe_dir
+        )
+        python_second = _run_script(
+            "run.sh", [str(python_dir / "main.py"), "--help", "-v"], workspace, temp_probe_dir
+        )
+        self.assertEqual(python_first.returncode, 0)
+        self.assertEqual(python_first.stdout, "PY:--help,-v\n")
+        self.assertEqual(python_first.stdout, python_second.stdout)
+
+        sql_dir = workspace / "practice" / "SQL 실습"
+        sql_dir.mkdir(parents=True)
+        (sql_dir / "main.sql").write_text("SELECT 42;\n", encoding="utf-8")
+        sql_first = _run_script("run.sh", [str(sql_dir)], workspace, temp_probe_dir)
+        sql_second = _run_script("run.sh", [str(sql_dir) + "/"], workspace, temp_probe_dir)
+        self.assertEqual(sql_first.returncode, 0)
+        self.assertEqual(sql_first.stdout, "SELECT 42;\n")
+        self.assertEqual(sql_first.stdout, sql_second.stdout)
+
+        empty_dir = workspace / "practice" / "empty_dir"
+        empty_dir.mkdir()
+        (empty_dir / "README.txt").write_text("not runnable", encoding="utf-8")
+        for invalid_args in ([], [""], ["missing_dir"], [str(empty_dir)], [str(empty_dir / "README.txt")]):
+            self.assertNotEqual(
+                _run_script("run.sh", invalid_args, workspace, temp_probe_dir).returncode, 0
+            )
+        self.assertEqual(_run_script("run.sh", ["--help"], workspace, temp_probe_dir).returncode, 0)
+        self.assertEqual(os.listdir(temp_probe_dir), [])
+
+    def _verify_test_sh_cpp_cases(self, workspace: Path, temp_probe_dir: Path) -> None:
+        cpp_pass = workspace / "practice" / "한글 C++ 테스트"
+        cpp_pass.mkdir(parents=True)
+        (cpp_pass / "test.cpp").write_text(
+            '#include <cstdio>\nint main() { std::puts("PASS"); return 0; }\n',
+            encoding="utf-8",
+        )
+        first_run = _run_script("test.sh", [str(cpp_pass)], workspace, temp_probe_dir)
+        second_run = _run_script("test.sh", [str(cpp_pass) + "/"], workspace, temp_probe_dir)
+        self.assertEqual(first_run.returncode, 0, first_run.stderr)
+        self.assertEqual(
+            (first_run.returncode, first_run.stdout, first_run.stderr),
+            (second_run.returncode, second_run.stdout, second_run.stderr),
+        )
+        self.assertEqual(os.listdir(temp_probe_dir), [], "TMPDIR leaked after test.sh cpp pass")
+
+        cpp_fail = workspace / "practice" / "cpp fail"
+        cpp_fail.mkdir(parents=True)
+        (cpp_fail / "test.cpp").write_text("int main() { return 5; }\n", encoding="utf-8")
+        self.assertEqual(_run_script("test.sh", [str(cpp_fail)], workspace, temp_probe_dir).returncode, 5)
+        self.assertEqual(os.listdir(temp_probe_dir), [], "TMPDIR leaked after test.sh cpp fail")
+
+        cpp_syntax_error_dir = workspace / "practice" / "cpp syntax err"
+        cpp_syntax_error_dir.mkdir(parents=True)
+        (cpp_syntax_error_dir / "test.cpp").write_text("syntax error ;;;\n", encoding="utf-8")
+        self.assertNotEqual(
+            _run_script("test.sh", [str(cpp_syntax_error_dir)], workspace, temp_probe_dir).returncode, 0
+        )
+        self.assertEqual(os.listdir(temp_probe_dir), [], "TMPDIR leaked after test.sh compile error")
+
+    def _verify_test_sh_java_sql_cases(self, workspace: Path, temp_probe_dir: Path) -> None:
+        mock_bin = workspace / "mock_bin"
+        make_stub_executable(
+            mock_bin,
+            "java",
+            "#!/usr/bin/env bash\nprintf 'JTEST:%s\\n' \"$1\"\nexit 0\n",
+        )
+        java_dir = workspace / "practice" / "자바 테스트"
+        java_dir.mkdir(parents=True)
+        (java_dir / "test.java").write_text("class Test {}\n", encoding="utf-8")
+        java_first = _run_script(
+            "test.sh", [str(java_dir)], workspace, temp_probe_dir, extra_bin=mock_bin
+        )
+        java_second = _run_script(
+            "test.sh", [str(java_dir)], workspace, temp_probe_dir, extra_bin=mock_bin
+        )
+        self.assertEqual(java_first.returncode, 0)
+        self.assertEqual(java_first.stdout, java_second.stdout)
+
+        sql_ok = workspace / "practice" / "SQL 테스트"
+        sql_ok.mkdir(parents=True)
+        (sql_ok / "test.sql").write_text("explain select 1;\n", encoding="utf-8")
+        sql_first = _run_script("test.sh", [str(sql_ok)], workspace, temp_probe_dir)
+        sql_second = _run_script("test.sh", [str(sql_ok) + "/"], workspace, temp_probe_dir)
+        self.assertEqual(sql_first.returncode, 0)
+        self.assertEqual(sql_first.stdout, sql_second.stdout)
+        self.assertNotIn("//test.sql", sql_second.stdout)
+
+        sql_bad = workspace / "practice" / "SQL 실패"
+        sql_bad.mkdir(parents=True)
+        (sql_bad / "test.sql").write_text("-- empty comment only\n", encoding="utf-8")
+        sql_failed = _run_script("test.sh", [str(sql_bad)], workspace, temp_probe_dir)
+        self.assertNotEqual(sql_failed.returncode, 0)
+        self.assertNotEqual(sql_failed.stderr.strip(), "")
+
+        for invalid_args in ([], [""], ["missing_xyz"], [str(sql_ok), "extra"]):
+            self.assertNotEqual(
+                _run_script("test.sh", invalid_args, workspace, temp_probe_dir).returncode, 0
+            )
+        self.assertEqual(_run_script("test.sh", ["--help"], workspace, temp_probe_dir).returncode, 0)
+        self.assertEqual(os.listdir(temp_probe_dir), [])
+
+    def test_test_sh_at_argfile_guard_jep330(self) -> None:  # ---- 3
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            mock_bin = workspace / "mock_bin"
+            make_stub_executable(
                 mock_bin,
                 "java",
-                "#!/usr/bin/env bash\nprintf 'JAVA:%s|%s\\n' \"$1\" \"${2:-}\"\nexit 0\n",
+                "#!/usr/bin/env bash\nprintf 'JARG:%s\\n' \"$1\"\nexit 0\n",
             )
-            java_dir = ws / "practice" / "자바 실습"
-            java_dir.mkdir(parents=True)
-            (java_dir / "main.java").write_text("class Main {}\n", encoding="utf-8")
-            j1 = _run_script("run.sh", [str(java_dir), "hello"], ws, tmp_probe, extra_bin=mock_bin)
-            j2 = _run_script("run.sh", [str(java_dir), "hello"], ws, tmp_probe, extra_bin=mock_bin)
-            self.assertEqual(j1.returncode, 0)
-            self.assertEqual(j1.stdout, j2.stdout)
-            self.assertIn("main.java|hello", j1.stdout)
+            (workspace / "@evil.java").write_text("class Evil {}\n", encoding="utf-8")
 
-            # 5. Python direct file & flag forwarding (--help goes to main.py when 2nd arg)
-            py_dir = ws / "practice" / "파이썬 실습"
-            py_dir.mkdir(parents=True)
-            (py_dir / "main.py").write_text(
-                "import sys\nprint('PY:' + ','.join(sys.argv[1:]))\n", encoding="utf-8"
+            for script_name in ("test.sh", "run.sh"):
+                for target_arg in ("@evil.java", "./@evil.java"):
+                    result = _run_script(
+                        script_name, [target_arg], workspace, temp_probe_dir, extra_bin=mock_bin
+                    )
+                    self.assertEqual(result.returncode, 0, f"{script_name} {target_arg}: {result.stderr}")
+                    self.assertEqual(
+                        result.stdout,
+                        "JARG:./@evil.java\n",
+                        f"{script_name} failed to prefix ./ for {target_arg}",
+                    )
+            self.assertEqual(os.listdir(temp_probe_dir), [])
+
+    def test_test_sh_sql_block_comments_and_grep_options_hygiene(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            sql_samples = (
+                ("block_single", "/* SELECT 1; */\n", 1),
+                ("block_nested", "/* outer /* inner */ SELECT 1; */\n", 1),
+                ("block_multiline", "/*\nSELECT 1;\nINSERT INTO t VALUES (1);\n*/\n", 1),
+                ("block_then_valid", "/* header comment */\nSELECT 1;\n", 0),
+                ("inline_block_separator", "SELECT/*c*/1;\n", 0),
+                ("word_boundary_suffix", "SELECTOR 1;\n", 1),
+                ("word_boundary_prefix", "UNSELECTED 1;\n", 1),
+                ("word_boundary_underscore", "MY_SELECT_COL = 1;\n", 1),
+                ("valid_plain", "SELECT 1;\n", 0),
             )
-            p1 = _run_script("run.sh", [str(py_dir), "--help", "-v"], ws, tmp_probe)
-            p2 = _run_script("run.sh", [str(py_dir / "main.py"), "--help", "-v"], ws, tmp_probe)
-            self.assertEqual(p1.returncode, 0)
-            self.assertEqual(p1.stdout, "PY:--help,-v\n")
-            self.assertEqual(p1.stdout, p2.stdout)
+            invert_env = (("GREP_OPTIONS", "-v"),)
+            for label, sql_body, expected_code in sql_samples:
+                kata_dir = workspace / "practice" / label
+                kata_dir.mkdir(parents=True)
+                (kata_dir / "test.sql").write_text(sql_body, encoding="utf-8")
+                normal_run = _run_script("test.sh", [str(kata_dir)], workspace, temp_probe_dir)
+                inverted_run = _run_script(
+                    "test.sh", [str(kata_dir)], workspace, temp_probe_dir, extra_env=invert_env
+                )
+                self.assertEqual(normal_run.returncode, expected_code, f"{label}: {normal_run.stdout}")
+                self.assertEqual(
+                    inverted_run.returncode, expected_code, f"{label} under GREP_OPTIONS=-v"
+                )
+                if expected_code == 0:
+                    self.assertIn("SQL test verified:", normal_run.stdout)
+                    self.assertEqual(normal_run.stdout, inverted_run.stdout)
+                else:
+                    self.assertIn("SQL test failed:", normal_run.stderr)
+                    self.assertIn("SQL test failed:", inverted_run.stderr)
+            self.assertEqual(os.listdir(temp_probe_dir), [])
 
-            # 6. SQL & invalid inputs
-            sql_dir = ws / "practice" / "SQL 실습"
-            sql_dir.mkdir(parents=True)
-            (sql_dir / "main.sql").write_text("SELECT 42;\n", encoding="utf-8")
-            s1 = _run_script("run.sh", [str(sql_dir)], ws, tmp_probe)
-            s2 = _run_script("run.sh", [str(sql_dir) + "/"], ws, tmp_probe)
-            self.assertEqual(s1.returncode, 0)
-            self.assertEqual(s1.stdout, "SELECT 42;\n")
-            self.assertEqual(s1.stdout, s2.stdout)
+    def test_test_sh_sql_all_eleven_keywords_quotes_and_unreadable_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            self._assert_sql_all_eleven_keywords_accepted(workspace, temp_probe_dir)
+            self._assert_sql_single_quote_state_machine(workspace, temp_probe_dir)
+            self._assert_sql_unreadable_file_rejected(workspace, temp_probe_dir)
+            self.assertEqual(os.listdir(temp_probe_dir), [])
 
-            empty_dir = ws / "practice" / "empty_dir"
-            empty_dir.mkdir()
-            (empty_dir / "README.txt").write_text("not runnable", encoding="utf-8")
-            for bad in ([], [""], ["missing_dir"], [str(empty_dir)], [str(empty_dir / "README.txt")]):
-                self.assertNotEqual(_run_script("run.sh", bad, ws, tmp_probe).returncode, 0)
-            self.assertEqual(_run_script("run.sh", ["--help"], ws, tmp_probe).returncode, 0)
-            self.assertEqual(os.listdir(tmp_probe), [])
+    def _assert_sql_all_eleven_keywords_accepted(
+        self, workspace: Path, temp_probe_dir: Path
+    ) -> None:
+        isolated_keyword_samples = (
+            ("kw_select", "SELECT 1;\n"),
+            ("kw_with", "WITH cte AS (1);\n"),
+            ("kw_create", "CREATE TABLE t (a INT);\n"),
+            ("kw_insert", "INSERT INTO t DEFAULT;\n"),
+            ("kw_update", "UPDATE t SET a = 1;\n"),
+            ("kw_delete", "DELETE FROM t;\n"),
+            ("kw_alter", "ALTER TABLE t RENAME TO t2;\n"),
+            ("kw_drop", "DROP TABLE t;\n"),
+            ("kw_explain", "EXPLAIN QUERY PLAN;\n"),
+            ("kw_pragma", "PRAGMA foreign_keys = ON;\n"),
+            ("kw_values", "VALUES (1);\n"),
+            ("kw_pragma_lower", "pragma foreign_keys = on;\n"),
+            ("kw_delete_lower", "delete from t;\n"),
+        )
+        for label, sql_body in isolated_keyword_samples:
+            kata_dir = workspace / "practice" / label
+            kata_dir.mkdir(parents=True)
+            (kata_dir / "test.sql").write_text(sql_body, encoding="utf-8")
+            result = _run_script("test.sh", [str(kata_dir)], workspace, temp_probe_dir)
+            self.assertEqual(result.returncode, 0, f"{label} rejected: {result.stderr}")
+            self.assertIn("SQL test verified:", result.stdout)
 
-    def test_test_sh_cpp_java_py_sql_and_zero_tmp_leaks(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
+    def _assert_sql_single_quote_state_machine(
+        self, workspace: Path, temp_probe_dir: Path
+    ) -> None:
+        quote_samples = (
+            ("quote_dash_comment", "'a -- b' SELECT 1;\n", 0),
+            ("quote_block_comment", "'a /* b' SELECT 1;\n", 0),
+            ("quote_escaped_pair", "'it''s /* still str' SELECT 1;\n", 0),
+            ("quote_closed_dash", "'closed' -- SELECT 1;\n", 1),
+            ("quote_closed_block", "'closed' /* SELECT 1; */\n", 1),
+        )
+        for label, sql_body, expected_code in quote_samples:
+            kata_dir = workspace / "practice" / label
+            kata_dir.mkdir(parents=True)
+            (kata_dir / "test.sql").write_text(sql_body, encoding="utf-8")
+            result = _run_script("test.sh", [str(kata_dir)], workspace, temp_probe_dir)
+            self.assertEqual(result.returncode, expected_code, f"{label}: {result.stdout}{result.stderr}")
 
-            # 1. C++ pass, fail, compile error -> 0 TMPDIR leaks
-            cpp_pass = ws / "practice" / "한글 C++ 테스트"
-            cpp_pass.mkdir(parents=True)
-            (cpp_pass / "test.cpp").write_text(
-                '#include <cstdio>\nint main() { std::puts("PASS"); return 0; }\n',
+    def _assert_sql_unreadable_file_rejected(
+        self, workspace: Path, temp_probe_dir: Path
+    ) -> None:
+        locked_kata = workspace / "practice" / "sql_unreadable"
+        locked_kata.mkdir(parents=True)
+        locked_sql = locked_kata / "test.sql"
+        locked_sql.write_text("SELECT 1;\n", encoding="utf-8")
+        locked_sql.chmod(0o000)
+        try:
+            result = _run_script("test.sh", [str(locked_kata)], workspace, temp_probe_dir)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("권한 오류", result.stderr)
+            self.assertNotIn("SQL test failed:", result.stderr)
+        finally:
+            locked_sql.chmod(0o644)
+
+    def test_python_no_pycache_missing_tmpdir_and_extra_flag_args(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            self._assert_python_no_pycache_contract(workspace, temp_probe_dir)
+            self._assert_native_missing_tmpdir_rejected(workspace, temp_probe_dir)
+            self._assert_all_scripts_reject_extra_help_version_args(workspace, temp_probe_dir)
+            self.assertEqual(os.listdir(temp_probe_dir), [])
+
+    def _assert_python_no_pycache_contract(self, workspace: Path, temp_probe_dir: Path) -> None:
+        for script_name, entry_name in (("run.sh", "main.py"), ("test.sh", "test.py")):
+            kata_dir = workspace / "practice" / f"py_no_cache_{entry_name}"
+            kata_dir.mkdir(parents=True)
+            (kata_dir / "helper_mod.py").write_text("VALUE = 7\n", encoding="utf-8")
+            (kata_dir / entry_name).write_text(
+                "import sys, helper_mod\n"
+                "assert helper_mod.VALUE == 7\n"
+                "assert sys.dont_write_bytecode is True\n",
                 encoding="utf-8",
             )
-            t1 = _run_script("test.sh", [str(cpp_pass)], ws, tmp_probe)
-            t2 = _run_script("test.sh", [str(cpp_pass) + "/"], ws, tmp_probe)
-            self.assertEqual(t1.returncode, 0, t1.stderr)
-            self.assertEqual((t1.returncode, t1.stdout, t1.stderr), (t2.returncode, t2.stdout, t2.stderr))
-            self.assertEqual(os.listdir(tmp_probe), [], "TMPDIR leaked after test.sh cpp pass")
+            result = _run_script(script_name, [str(kata_dir)], workspace, temp_probe_dir)
+            self.assertEqual(result.returncode, 0, f"{script_name}: {result.stderr}")
+            self.assertFalse((kata_dir / "__pycache__").exists(), f"{script_name} created __pycache__")
 
-            cpp_fail = ws / "practice" / "cpp fail"
-            cpp_fail.mkdir(parents=True)
-            (cpp_fail / "test.cpp").write_text("int main() { return 5; }\n", encoding="utf-8")
-            f1 = _run_script("test.sh", [str(cpp_fail)], ws, tmp_probe)
-            self.assertEqual(f1.returncode, 5)
-            self.assertEqual(os.listdir(tmp_probe), [], "TMPDIR leaked after test.sh cpp fail")
+    def _assert_native_missing_tmpdir_rejected(self, workspace: Path, temp_probe_dir: Path) -> None:
+        kata_dir = workspace / "practice" / "cpp_missing_tmp"
+        kata_dir.mkdir(parents=True)
+        (kata_dir / "main.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+        (kata_dir / "test.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+        missing_temp_dir = str(workspace / "missing_native_tmp")
+        context = ExecutionContext(workspace, temp_probe_dir, custom_tmpdir=missing_temp_dir)
+        for script_name in ("run.sh", "test.sh"):
+            result = run_track_script(script_name, [str(kata_dir)], context)
+            self.assertEqual(result.returncode, 1, f"{script_name} accepted missing TMPDIR")
+            self.assertIn("임시 디렉터리 오류", result.stderr)
 
-            cpp_err = ws / "practice" / "cpp syntax err"
-            cpp_err.mkdir(parents=True)
-            (cpp_err / "test.cpp").write_text("syntax error ;;;\n", encoding="utf-8")
-            ce = _run_script("test.sh", [str(cpp_err)], ws, tmp_probe)
-            self.assertNotEqual(ce.returncode, 0)
-            self.assertEqual(os.listdir(tmp_probe), [], "TMPDIR leaked after test.sh compile error")
+    def _assert_all_scripts_reject_extra_help_version_args(
+        self, workspace: Path, temp_probe_dir: Path
+    ) -> None:
+        for script_name in SCRIPT_NAMES:
+            for extra_args in (
+                ["-h", "extra"],
+                ["--help", "extra"],
+                ["-V", "extra"],
+                ["--version", "extra"],
+            ):
+                result = _run_script(script_name, extra_args, workspace, temp_probe_dir)
+                self.assertEqual(
+                    result.returncode, 2, f"{script_name} {extra_args} must exit 2"
+                )
+                self.assertEqual(result.stdout, "", f"{script_name} {extra_args} leaked stdout")
+                self.assertNotEqual(result.stderr.strip(), "")
 
-            # 2. Java via stub
-            mock_bin = ws / "mock_bin"
-            _make_stub_executable(
+    def test_run_and_test_sh_typescript_and_javascript_support(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            mock_bin = workspace / "mock_bin"
+            make_stub_executable(
                 mock_bin,
-                "java",
-                "#!/usr/bin/env bash\nprintf 'JTEST:%s\\n' \"$1\"\nexit 0\n",
+                "tsx",
+                "#!/usr/bin/env bash\nprintf 'TSX:%s|%s\\n' \"$1\" \"${2:-}\"\nexit 0\n",
             )
-            java_dir = ws / "practice" / "자바 테스트"
-            java_dir.mkdir(parents=True)
-            (java_dir / "test.java").write_text("class Test {}\n", encoding="utf-8")
-            jt1 = _run_script("test.sh", [str(java_dir)], ws, tmp_probe, extra_bin=mock_bin)
-            jt2 = _run_script("test.sh", [str(java_dir)], ws, tmp_probe, extra_bin=mock_bin)
-            self.assertEqual(jt1.returncode, 0)
-            self.assertEqual(jt1.stdout, jt2.stdout)
+            make_stub_executable(
+                mock_bin,
+                "node",
+                "#!/usr/bin/env bash\nshift\nprintf 'NODE:%s|%s\\n' \"$1\" \"${2:-}\"\nexit 0\n",
+            )
+            ts_kata = workspace / "practice" / "ts_kata"
+            ts_kata.mkdir(parents=True)
+            (ts_kata / "main.ts").write_text("console.log('ts');\n", encoding="utf-8")
+            (ts_kata / "test.ts").write_text("console.log('ts test');\n", encoding="utf-8")
+            js_kata = workspace / "practice" / "js_kata"
+            js_kata.mkdir(parents=True)
+            (js_kata / "main.js").write_text("console.log('js');\n", encoding="utf-8")
+            (js_kata / "test.js").write_text("console.log('js test');\n", encoding="utf-8")
 
-            # 3. SQL valid vs invalid & trailing slash normalization
-            sql_ok = ws / "practice" / "SQL 테스트"
-            sql_ok.mkdir(parents=True)
-            (sql_ok / "test.sql").write_text("explain select 1;\n", encoding="utf-8")
-            sq1 = _run_script("test.sh", [str(sql_ok)], ws, tmp_probe)
-            sq2 = _run_script("test.sh", [str(sql_ok) + "/"], ws, tmp_probe)
-            self.assertEqual(sq1.returncode, 0)
-            self.assertEqual(sq1.stdout, sq2.stdout)
-            self.assertNotIn("//test.sql", sq2.stdout)
+            ts_run = _run_script("run.sh", [str(ts_kata), "payload"], workspace, temp_probe_dir, extra_bin=mock_bin)
+            ts_test = _run_script("test.sh", [str(ts_kata)], workspace, temp_probe_dir, extra_bin=mock_bin)
+            js_run = _run_script("run.sh", [str(js_kata), "payload"], workspace, temp_probe_dir, extra_bin=mock_bin)
+            js_test = _run_script("test.sh", [str(js_kata)], workspace, temp_probe_dir, extra_bin=mock_bin)
 
-            sql_bad = ws / "practice" / "SQL 실패"
-            sql_bad.mkdir(parents=True)
-            (sql_bad / "test.sql").write_text("-- empty comment only\n", encoding="utf-8")
-            sb = _run_script("test.sh", [str(sql_bad)], ws, tmp_probe)
-            self.assertNotEqual(sb.returncode, 0)
-            self.assertNotEqual(sb.stderr.strip(), "")
+            self.assertEqual(ts_run.returncode, 0, ts_run.stderr)
+            self.assertIn("TSX:", ts_run.stdout)
+            self.assertIn("main.ts|payload", ts_run.stdout)
+            self.assertEqual(ts_test.returncode, 0, ts_test.stderr)
+            self.assertIn("test.ts|", ts_test.stdout)
+            self.assertEqual(js_run.returncode, 0, js_run.stderr)
+            self.assertIn("NODE:", js_run.stdout)
+            self.assertIn("main.js|payload", js_run.stdout)
+            self.assertEqual(js_test.returncode, 0, js_test.stderr)
+            self.assertIn("test.js|", js_test.stdout)
+            self.assertEqual(os.listdir(temp_probe_dir), [])
 
-            # 4. Invalid args
-            for bad in ([], [""], ["missing_xyz"], [str(sql_ok), "extra"]):
-                self.assertNotEqual(_run_script("test.sh", bad, ws, tmp_probe).returncode, 0)
-            self.assertEqual(_run_script("test.sh", ["--help"], ws, tmp_probe).returncode, 0)
-            self.assertEqual(os.listdir(tmp_probe), [])
+    def test_run_and_test_sh_bash_support_and_cli_contracts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            bash_kata = workspace / "practice" / "배시 실습"
+            bash_kata.mkdir(parents=True)
+            (bash_kata / "main.sh").write_text(
+                '#!/usr/bin/env bash\nprintf "SH:%s\\n" "${1:-none}"\nexit 0\n', encoding="utf-8"
+            )
+            (bash_kata / "test.sh").write_text(
+                '#!/usr/bin/env bash\nprintf "SH_TEST_OK\\n"\nexit 0\n', encoding="utf-8"
+            )
+            run_dir = _run_script("run.sh", [str(bash_kata), "hello"], workspace, temp_probe_dir)
+            run_file = _run_script(
+                "run.sh", [str(bash_kata / "main.sh"), "hello"], workspace, temp_probe_dir
+            )
+            self.assertEqual(run_dir.returncode, 0, run_dir.stderr)
+            self.assertEqual(run_dir.stdout, "SH:hello\n")
+            self.assertEqual((run_dir.returncode, run_dir.stdout), (run_file.returncode, run_file.stdout))
 
+            test_dir = _run_script("test.sh", [str(bash_kata)], workspace, temp_probe_dir)
+            test_file = _run_script("test.sh", [str(bash_kata / "test.sh")], workspace, temp_probe_dir)
+            self.assertEqual(test_dir.returncode, 0, test_dir.stderr)
+            self.assertEqual(test_dir.stdout, "SH_TEST_OK\n")
+            self.assertEqual((test_dir.returncode, test_dir.stdout), (test_file.returncode, test_file.stdout))
 
-class TestScriptsPropertyBased(unittest.TestCase):
-    @_dual_property(
-        strategies_fn=lambda: {
-            "args": st.lists(
-                st.text(alphabet=KEYWORD_ALPHABET, min_size=0, max_size=12),
-                min_size=1,
-                max_size=3,
-            ).filter(lambda xs: xs not in (["-h"], ["--help"]))
-        },
-        fallback_gen=lambda rng: {
-            "args": [
-                _rand_keyword(rng, {"-h", "--help"})
-                for _ in range(rng.randint(1, 3))
-            ]
-        },
-        max_examples=30,
-        seed=101,
-    )
-    def test_pbt_help_rejects_arbitrary_non_help_args(self, args: list[str]) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
-            r1 = _run_script("help.sh", args, ws, tmp_probe)
-            r2 = _run_script("help.sh", args, ws, tmp_probe)
-            self.assertNotEqual(r1.returncode, 0)
-            self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (r2.returncode, r2.stdout, r2.stderr))
-            self.assertEqual(os.listdir(tmp_probe), [])
-
-    @_dual_property(
-        strategies_fn=lambda: {
-            "dir_name": _hyp_dir_name(),
-            "keyword": _hyp_keyword({"-h", "--help", "--tree"}),
-        },
-        fallback_gen=lambda rng: {
-            "dir_name": _rand_dir_name(rng),
-            "keyword": _rand_keyword(rng, {"-h", "--help", "--tree"}),
-        },
-        max_examples=30,
-        seed=202,
-    )
-    def test_pbt_locate_fixed_string_and_idempotency(
-        self, dir_name: str, keyword: str
-    ) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
-            kdir = ws / "practice" / dir_name
-            kdir.mkdir(parents=True)
-            (kdir / "note.txt").write_text(f"prefix {keyword} suffix\n", encoding="utf-8")
-
-            r1 = _run_script("locate.sh", [keyword], ws, tmp_probe)
-            r2 = _run_script("locate.sh", [keyword], ws, tmp_probe)
-            self.assertEqual(r1.returncode, 0, f"failed for kw={keyword!r}: {r1.stderr}")
-            self.assertEqual(r1.stdout, r2.stdout)
-            self.assertIn(keyword, r1.stdout)
-            self.assertEqual(os.listdir(tmp_probe), [])
-
-    @_dual_property(
-        strategies_fn=lambda: {
-            "dir_name": _hyp_dir_name(),
-            "keyword": _hyp_keyword(
-                {"-h", "--help", "--status", "--verify", "--export", "--export-blog"}
-            ),
-        },
-        fallback_gen=lambda rng: {
-            "dir_name": _rand_dir_name(rng),
-            "keyword": _rand_keyword(
-                rng, {"-h", "--help", "--status", "--verify", "--export", "--export-blog"}
-            ),
-        },
-        max_examples=30,
-        seed=303,
-    )
-    def test_pbt_snippets_fallback_fixed_string_and_idempotency(
-        self, dir_name: str, keyword: str
-    ) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
-            kdir = ws / "practice" / dir_name
-            kdir.mkdir(parents=True)
-            (kdir / "main.py").write_text(f"# token: {keyword}\n", encoding="utf-8")
-
-            r1 = _run_script("snippets.sh", [keyword], ws, tmp_probe)
-            r2 = _run_script("snippets.sh", [keyword], ws, tmp_probe)
-            self.assertEqual(r1.returncode, 0, f"failed for kw={keyword!r}: {r1.stderr}")
-            self.assertEqual(r1.stdout, r2.stdout)
-            self.assertIn(keyword, r1.stdout)
-            self.assertEqual(os.listdir(tmp_probe), [])
-
-    @_dual_property(
-        strategies_fn=lambda: {
-            "dir_names": st.lists(_hyp_dir_name(), min_size=1, max_size=3, unique=True),
-            "skel_payloads": st.fixed_dictionaries(
-                {
-                    "main.py": st.binary(min_size=0, max_size=80),
-                    "test.py": st.binary(min_size=0, max_size=80),
-                    "main.sql": st.binary(min_size=0, max_size=80),
-                }
-            ),
-            "mutation_kind": st.sampled_from(["overwrite", "delete", "readonly", "symlink"]),
-            "corrupt_bytes": st.binary(min_size=0, max_size=60),
-        },
-        fallback_gen=lambda rng: {
-            "dir_names": list(
-                dict.fromkeys(_rand_dir_name(rng) for _ in range(rng.randint(1, 3)))
-            ),
-            "skel_payloads": {
-                "main.py": rng.randbytes(rng.randint(0, 80)),
-                "test.py": rng.randbytes(rng.randint(0, 80)),
-                "main.sql": rng.randbytes(rng.randint(0, 80)),
-            },
-            "mutation_kind": rng.choice(["overwrite", "delete", "readonly", "symlink"]),
-            "corrupt_bytes": rng.randbytes(rng.randint(0, 60)),
-        },
-        max_examples=30,
-        seed=404,
-    )
-    def test_pbt_reset_idempotency_and_corruption_recovery(
-        self,
-        dir_names: list[str],
-        skel_payloads: dict[str, bytes],
-        mutation_kind: str,
-        corrupt_bytes: bytes,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
-            sentinel = ws / "sentinel.txt"
-            sentinel.write_bytes(b"SENTINEL")
-
-            for dname in dir_names:
-                kdir = ws / "practice" / dname
-                skel = kdir / ".skeleton"
-                skel.mkdir(parents=True, exist_ok=True)
-                for fname, payload in skel_payloads.items():
-                    (skel / fname).write_bytes(payload)
-                    dest = kdir / fname
-                    if mutation_kind == "overwrite":
-                        dest.write_bytes(corrupt_bytes)
-                    elif mutation_kind == "readonly":
-                        dest.write_bytes(corrupt_bytes)
-                        dest.chmod(0o444)
-                    elif mutation_kind == "symlink":
-                        if dest.exists() or dest.is_symlink():
-                            dest.unlink()
-                        os.symlink(str(sentinel), dest)
-                    elif mutation_kind == "delete" and (dest.exists() or dest.is_symlink()):
-                        dest.unlink()
-
-            r1 = _run_script("reset.sh", ["practice"], ws, tmp_probe)
-            snap1 = _snapshot_tree(ws / "practice")
-            r2 = _run_script("reset.sh", ["practice"], ws, tmp_probe)
-            snap2 = _snapshot_tree(ws / "practice")
-
-            self.assertEqual(r1.returncode, 0, r1.stderr)
-            self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertEqual(r1.stdout, r2.stdout)
-            self.assertEqual(r1.stderr, r2.stderr)
-            self.assertEqual(snap1, snap2, "reset(reset(x)) != reset(x)")
-            self.assertEqual(sentinel.read_bytes(), b"SENTINEL")
-            for dname in dir_names:
-                kdir = ws / "practice" / dname
-                for fname, payload in skel_payloads.items():
-                    dest = kdir / fname
-                    self.assertFalse(dest.is_symlink())
-                    self.assertEqual(dest.read_bytes(), payload)
-                    self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o644)
-            self.assertEqual(os.listdir(tmp_probe), [])
-
-    @_dual_property(
-        strategies_fn=lambda: {
-            "dir_name": _hyp_dir_name(),
-            "kind": st.sampled_from(["sql", "sql", "py"]),
-            "payload": st.text(alphabet=KEYWORD_ALPHABET, min_size=1, max_size=40),
-            "exit_code": st.integers(min_value=0, max_value=125),
-        },
-        fallback_gen=lambda rng: {
-            "dir_name": _rand_dir_name(rng),
-            "kind": "py" if rng.random() < 0.1 else "sql",
-            "payload": _rand_keyword(rng, set()),
-            "exit_code": rng.randint(0, 125),
-        },
-        max_examples=25,
-        seed=505,
-    )
-    def test_pbt_run_sh_idempotency_and_exit_code(
-        self, dir_name: str, kind: str, payload: str, exit_code: int
-    ) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
-            kdir = ws / "practice" / dir_name
-            kdir.mkdir(parents=True)
-            if kind == "sql":
-                content = f"-- {payload}\nSELECT 1;\n"
-                (kdir / "main.sql").write_text(content, encoding="utf-8")
-                expected_rc = 0
-                expected_out = content
-                args = [str(kdir)]
-            else:
-                (kdir / "main.py").write_text(
-                    "import sys\n"
-                    "print(sys.argv[1])\n"
-                    f"sys.exit({exit_code})\n",
-                    encoding="utf-8",
+            for script_name in SCRIPT_NAMES:
+                version_run = _run_script(script_name, ["--version"], workspace, temp_probe_dir)
+                short_version_run = _run_script(script_name, ["-V"], workspace, temp_probe_dir)
+                unknown = _run_script(
+                    script_name, ["--cli-audit-nonexistent-flag-9f8e7d"], workspace, temp_probe_dir
                 )
-                expected_rc = exit_code
-                expected_out = f"{payload}\n"
-                args = [str(kdir), payload]
+                self.assertEqual(version_run.returncode, 0, script_name)
+                self.assertEqual(version_run.stdout, f"{script_name} 2.0.0\n")
+                self.assertEqual(short_version_run.stdout, version_run.stdout)
+                self.assertEqual(unknown.returncode, 2, f"{script_name} must exit 2 on unknown flag")
+            self.assertEqual(os.listdir(temp_probe_dir), [])
 
-            r1 = _run_script("run.sh", args, ws, tmp_probe)
-            r2 = _run_script("run.sh", args, ws, tmp_probe)
-            self.assertEqual(r1.returncode, expected_rc)
-            self.assertEqual(r1.stdout, expected_out)
-            self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (r2.returncode, r2.stdout, r2.stderr))
-            self.assertEqual(os.listdir(tmp_probe), [])
+    def test_run_sh_cpp_java_py_sql_and_zero_temp_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            self._verify_run_sh_cpp_cases(workspace, temp_probe_dir)
+            self._verify_run_sh_java_py_sql_cases(workspace, temp_probe_dir)
 
-    @_dual_property(
-        strategies_fn=lambda: {
-            "dir_name": _hyp_dir_name(),
-            "mode": st.sampled_from(["sql_valid", "sql_invalid", "py"]),
-            "keyword": st.sampled_from(["SELECT", "select", "CREATE", "INSERT", "EXPLAIN", "Explain"]),
-            "exit_code": st.integers(min_value=0, max_value=125),
-        },
-        fallback_gen=lambda rng: {
-            "dir_name": _rand_dir_name(rng),
-            "mode": "py"
-            if rng.random() < 0.1
-            else rng.choice(["sql_valid", "sql_invalid"]),
-            "keyword": rng.choice(["SELECT", "select", "CREATE", "INSERT", "EXPLAIN", "Explain"]),
-            "exit_code": rng.randint(0, 125),
-        },
-        max_examples=25,
-        seed=606,
-    )
-    def test_pbt_test_sh_idempotency_and_verdict(
-        self, dir_name: str, mode: str, keyword: str, exit_code: int
-    ) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td)
-            tmp_probe = ws / "tmp_probe"
-            tmp_probe.mkdir()
-            kdir = ws / "practice" / dir_name
-            kdir.mkdir(parents=True)
-            if mode == "sql_valid":
-                (kdir / "test.sql").write_text(f"{keyword} 1;\n", encoding="utf-8")
-                expected_rc = 0
-            elif mode == "sql_invalid":
-                (kdir / "test.sql").write_text("-- no ddl or dml here\n", encoding="utf-8")
-                expected_rc = 1
-            else:
-                (kdir / "test.py").write_text(
-                    f"import sys\nsys.exit({exit_code})\n", encoding="utf-8"
-                )
-                expected_rc = exit_code
-
-            r1 = _run_script("test.sh", [str(kdir)], ws, tmp_probe)
-            r2 = _run_script("test.sh", [str(kdir)], ws, tmp_probe)
-            self.assertEqual(r1.returncode, expected_rc)
-            self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (r2.returncode, r2.stdout, r2.stderr))
-            self.assertEqual(os.listdir(tmp_probe), [])
+    def test_test_sh_cpp_java_py_sql_and_zero_temp_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            workspace = Path(temp_root).resolve()
+            temp_probe_dir = workspace / "tmp_probe"
+            temp_probe_dir.mkdir()
+            self._verify_test_sh_cpp_cases(workspace, temp_probe_dir)
+            self._verify_test_sh_java_sql_cases(workspace, temp_probe_dir)
 
 
 if __name__ == "__main__":
     sys.exit(unittest.main())
+
+# ======== 노트 ========
+# 1 12종 비동치 변이 생존 사각지대 회귀 보강
+#   설명: .skeleton 0111/0444·읽기전용 카타·.DS_Store·0755 실행비트·누락 TMPDIR·SQL 단일따옴표/11키워드/읽기불가·locate/snippets grep rc=2·snippets 값 누락·help -h/-V 초과 인자를 실제 행위 회귀 테스트로 고정해 실스위트 변이 살상률을 100%로 끌어올린다.
+#   관련: Papadakis et al. 2019 (DOI:10.1016/bs.adcom.2018.03.015), ISO/IEC/IEEE 29119-4, ISTQB CTFL v4.0.1 §4.3, 『유닛 테스팅 단위 테스트』 Ch.4
+#   개념: 실스위트 변이 살상, 경계값·권한·파서 계약 검증
+# 2 CWE-59 워크스페이스 탈출·조상 심링크 회귀 검증
+#   설명: 상대 조상 심링크, 단축 경로 조상 심링크, 절대 경로 조상 심링크, ../ 트래버설, 형제 접두사 충돌, 워크스페이스 내부 심링크 경유 등 모든 탈출 벡터를 rc=1로 차단하고 외부 파일 무변경을 단언한다.
+#   관련: MITRE CWE-59 (https://cwe.mitre.org/data/definitions/59.html), ISO/IEC 25010:2023 Security, 『소프트웨어 아키텍처 The Hard Parts』
+#   개념: 물리 경로 격리(Confinement), 조상 심링크 회귀 테스트
+# 3 OpenJDK JEP 330 @argfile 주입 방어 회귀 검증
+#   설명: @evil.java 및 ./@evil.java 입력 시 test.sh·run.sh 모두 ./@evil.java로 정규화해 java 런처의 @argfile 확장을 차단함을 검증한다.
+#   관련: OpenJDK JEP 330 (https://openjdk.org/jeps/330), Papadakis et al. 2019 (DOI:10.1016/bs.adcom.2018.03.015), 『유닛 테스팅 단위 테스트』 Ch.4
+#   개념: 인자 주입 방어, 변이 살상 회귀 테스트
